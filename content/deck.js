@@ -20,6 +20,7 @@ BH.startDeck = async () => {
   const REST_AFTER = 20 * 1000;
   const COMPOSE_IDLE_DROP = 4000;
   const MAX_COLUMN_ITEMS = 120;
+  const MAX_SEEN_IDS = 1500;
   const INITIAL_RENDER = 20;
   const RENDER_STEP = 20;
   const MAX_DOM_AT_TOP = 36;
@@ -161,6 +162,7 @@ BH.startDeck = async () => {
       pendingItems: [],
       renderLimit: INITIAL_RENDER,
       renderedIndex: 0,
+      topCursor: '',
       bottomCursor: '',
       loadingMore: false,
       fetching: false,
@@ -322,12 +324,22 @@ BH.startDeck = async () => {
     }
   }
 
+  function rememberSeen(view, id) {
+    if (!id) return;
+    view.seenIds.add(id);
+    if (view.seenIds.size > MAX_SEEN_IDS) {
+      const oldest = view.seenIds.values().next().value;
+      view.seenIds.delete(oldest);
+    }
+  }
+
   function flushPending(view, scrollToTop = false) {
     if (!view.pendingItems.length) return;
     const added = view.pendingItems.splice(0);
-    view.items.unshift(...added);
+    const pinIdx = view.items.findIndex((it) => !it.pinned);
+    view.items.splice(pinIdx < 0 ? 0 : pinIdx, 0, ...added);
     if (view.atTop && view.items.length > MAX_COLUMN_ITEMS) {
-      for (const dropped of view.items.splice(MAX_COLUMN_ITEMS)) view.seenIds.delete(dropped.id);
+      view.items.length = MAX_COLUMN_ITEMS;
     }
     updateNewBar(view);
     setState(view, { atTop: scrollToTop ? true : view.atTop, waiting: false });
@@ -349,16 +361,17 @@ BH.startDeck = async () => {
     view.mode = 'native';
     if (!view.loadedOnce) view.spinner.classList.add('is-active');
     try {
-      const { items, bottomCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts);
+      const { items, topCursor, bottomCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts);
       if (!views.has(view.column.id)) return;
       view.items = [];
       view.seenIds.clear();
       view.pendingItems = [];
       for (const it of items) {
         if (it.id && view.seenIds.has(it.id)) continue;
-        if (it.id) view.seenIds.add(it.id);
+        rememberSeen(view, it.id);
         view.items.push(it);
       }
+      view.topCursor = topCursor || '';
       view.bottomCursor = bottomCursor;
       view.loadedOnce = true;
       view.touched = Date.now();
@@ -422,7 +435,7 @@ BH.startDeck = async () => {
       let added = 0;
       for (const it of items) {
         if (it.id && view.seenIds.has(it.id)) continue;
-        if (it.id) view.seenIds.add(it.id);
+        rememberSeen(view, it.id);
         view.items.push(it);
         if (BH.render.matchesFilter(it, view.column.opts, settings, exclude, applyTimeline)) {
           const node = BH.render.renderItem(it, cb, settings);
@@ -441,6 +454,14 @@ BH.startDeck = async () => {
     }
   }
 
+  function usesTopCursor(column) {
+    const { type, opts } = column;
+    if (type === 'trending') return false;
+    if (type === 'home' && ((opts.timeline || 'following') === 'for-you' || opts.order === 'popular')) return false;
+    if (type === 'search' && opts.top) return false;
+    return true;
+  }
+
   async function lookNative(view) {
     if (view.fetching || !view.loadedOnce || view.panels.length) return;
     if (performance.now() - view.lastTouch < 3000 || String(getSelection()) !== '') {
@@ -449,26 +470,49 @@ BH.startDeck = async () => {
     }
     view.fetching = true;
     try {
-      const { items } = await BH.api.fetchColumn(view.column.type, view.column.opts);
+      const chronological = usesTopCursor(view.column);
+      const cursor = chronological ? view.topCursor : '';
+      const { items, topCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts, cursor);
       if (!views.has(view.column.id)) return;
       view.touched = Date.now();
+      if (topCursor) view.topCursor = topCursor;
+
+      // Trending reorders as a ranked snapshot rather than prepending.
+      if (view.column.type === 'trending') {
+        const nextIds = items.map((x) => x.id).join(',');
+        const prevIds = view.items.map((x) => x.id).join(',');
+        if (items.length && nextIds !== prevIds && view.atTop && settings.stream) {
+          view.items = items;
+          view.seenIds.clear();
+          for (const it of items) rememberSeen(view, it.id);
+          renderNativeItems(view);
+        }
+        return;
+      }
+
       const fresh = [];
       for (const it of items) {
-        if (!it.id || view.seenIds.has(it.id) || it.pinned) continue;
-        view.seenIds.add(it.id);
+        if (!it.id || it.pinned) continue;
+        if (view.seenIds.has(it.id)) {
+          // Stop at the first already-seen item so older shifted tail items never jump to top.
+          if (chronological) break;
+          continue;
+        }
+        rememberSeen(view, it.id);
         fresh.push(it);
       }
       if (!fresh.length) return;
+
       const exclude = BH.render.parseExclude(view.column.opts);
       const applyTimeline = BH.TWEET_TYPES.has(view.column.type);
       const visibleFresh = fresh.filter((it) => BH.render.matchesFilter(it, view.column.opts, settings, exclude, applyTimeline));
 
       const hasAudioPlaying = view.feed && [...view.feed.querySelectorAll('video')].some((v) => !v.paused && !v.muted);
       if (settings.stream && view.atTop && !hasAudioPlaying && performance.now() - view.lastTouch >= 3000) {
-        view.items.unshift(...fresh);
-        if (view.items.length > MAX_COLUMN_ITEMS) {
-          for (const dropped of view.items.splice(MAX_COLUMN_ITEMS)) view.seenIds.delete(dropped.id);
-        }
+        const pinIdx = view.items.findIndex((it) => !it.pinned);
+        const insertAt = pinIdx < 0 ? 0 : pinIdx;
+        view.items.splice(insertAt, 0, ...fresh);
+        if (view.items.length > MAX_COLUMN_ITEMS) view.items.length = MAX_COLUMN_ITEMS;
         if (visibleFresh.length && view.feed) {
           const cb = makeRenderCallbacks(view);
           const frag = document.createDocumentFragment();
@@ -476,14 +520,19 @@ BH.startDeck = async () => {
             const node = BH.render.renderItem(it, cb, settings);
             if (node) frag.append(node);
           }
-          view.newBar.after(frag);
+          // Insert after any pinned tweets so pinned tweets stay pinned at the top.
+          let anchor = view.newBar;
+          for (let i = 0; i < insertAt; i++) {
+            if (anchor.nextElementSibling?.classList.contains('bh-tweet')) anchor = anchor.nextElementSibling;
+          }
+          anchor.after(frag);
           view.renderedIndex = Math.min(view.items.length, view.renderedIndex + fresh.length);
-          // Trim excess DOM nodes past MAX_DOM_AT_TOP while scrolled to top to keep RAM flat.
           const children = view.feed.children;
           while (children.length > MAX_DOM_AT_TOP + 1) {
             children[children.length - 1].remove();
             if (view.renderedIndex > MAX_DOM_AT_TOP) view.renderedIndex--;
           }
+          view.renderLimit = Math.min(MAX_DOM_AT_TOP, Math.max(INITIAL_RENDER, children.length - 1));
         }
       } else if (visibleFresh.length) {
         view.pendingItems.unshift(...fresh);
@@ -566,7 +615,13 @@ BH.startDeck = async () => {
       if (!view) continue;
       view.onScreen = entry.isIntersecting;
       view.root.classList.toggle('is-on-screen', entry.isIntersecting);
-      if (entry.isIntersecting) loadSoon(view);
+      if (entry.isIntersecting) {
+        loadSoon(view);
+        if (view.mode === 'native' && view.loadedOnce && settings.stream && Date.now() >= view.lookAt) {
+          view.lookAt = Date.now() + lookEvery(view.column.type);
+          lookNative(view);
+        }
+      }
       if (view.frame) setFrameVisible(view.frame, entry.isIntersecting && !view.panels.length && !document.hidden);
       const topPanel = view.panels.at(-1);
       if (topPanel?.frame) setFrameVisible(topPanel.frame, entry.isIntersecting && !document.hidden);
@@ -648,13 +703,29 @@ BH.startDeck = async () => {
   };
 
   let tickTimer = 0;
+  let lastRelTimeTick = Date.now();
+  function refreshTimestamps(now) {
+    if (now - lastRelTimeTick < 30_000) return;
+    lastRelTimeTick = now;
+    for (const el of document.querySelectorAll('.bh-time[data-ts]')) {
+      const next = BH.formatRelTime(Number(el.dataset.ts));
+      if (next && el.textContent !== next) el.textContent = next;
+    }
+  }
+
   function tick() {
-    if (document.hidden || !settings.stream) return;
+    if (document.hidden) return;
     const now = Date.now();
+    refreshTimestamps(now);
+    if (!settings.stream) return;
     restFarColumns(now);
     let best = null;
     for (const v of views.values()) {
       if (v.column.type === 'messages' || v.panels.length) continue;
+      if (v.mode === 'native' && v.pendingItems.length && v.atTop && performance.now() - v.lastTouch >= 3000) {
+        const hasAudio = v.feed && [...v.feed.querySelectorAll('video')].some((m) => !m.paused && !m.muted);
+        if (!hasAudio) flushPending(v, false);
+      }
       if (now < v.lookAt || now < (limitedUntil.get(v.column.type) || 0)) continue;
       if (v.mode === 'native') {
         if (!v.loadedOnce || v.fetching || !v.onScreen) continue;
@@ -680,7 +751,7 @@ BH.startDeck = async () => {
   document.addEventListener('visibilitychange', () => {
     const hidden = document.hidden;
     if (hidden) stopScheduler();
-    else startScheduler();
+    else { startScheduler(); setTimeout(tick, 150); }
     for (const view of views.values()) {
       if (view.frame) setFrameVisible(view.frame, !hidden && view.onScreen && !view.panels.length);
       const topPanel = view.panels.at(-1);

@@ -279,7 +279,7 @@
         h('span', { class: 'bh-name' }, author.name),
         renderBadge(author),
         h('span', { class: 'bh-handle' }, `@${author.handle}`),
-        h('time', { class: 'bh-time', title: quote.createdAt ? new Date(quote.createdAt).toLocaleString() : '' }, BH.formatRelTime(quote.createdAt))),
+        h('time', { class: 'bh-time', dataset: quote.createdAt ? { ts: String(quote.createdAt) } : undefined, title: quote.createdAt ? new Date(quote.createdAt).toLocaleString() : '' }, BH.formatRelTime(quote.createdAt))),
       quote.text && h('div', { class: 'bh-tweet-text is-quote' }, renderRichText(quote.text, quote.entities, quote.displayRange, cb, Boolean(quote.media?.length))),
       media);
   }
@@ -623,6 +623,7 @@
       h('a', {
         class: 'bh-time',
         href: tweet.path,
+        dataset: tweet.createdAt ? { ts: String(tweet.createdAt) } : undefined,
         title: tweet.createdAt ? new Date(tweet.createdAt).toLocaleString() : '',
         onclick: (e) => { e.preventDefault(); e.stopPropagation(); cb.openPath(tweet.path); },
       }, BH.formatRelTime(tweet.createdAt)));
@@ -701,7 +702,7 @@
           avatars.length > 0 && h('div', { class: 'bh-notif-avs' }, avatars),
           h('div', { class: 'bh-notif-head' },
             h('span', { class: 'bh-notif-msg' }, text),
-            item.timestamp > 0 && h('time', { class: 'bh-time' }, BH.formatRelTime(item.timestamp))),
+            item.timestamp > 0 && h('time', { class: 'bh-time', dataset: { ts: String(item.timestamp) } }, BH.formatRelTime(item.timestamp))),
           item.additionalText && h('div', { class: 'bh-notif-sub' }, item.additionalText),
           item.targetTweet?.text && h('div', { class: 'bh-notif-sub' }, item.targetTweet.text))));
   }
