@@ -84,7 +84,7 @@ BH.startDeck = async () => {
     if (event.origin !== location.origin || event.data?.bh !== 1) return;
     for (const [frame, { onMessage }] of frames) {
       if (frame.contentWindow !== event.source) continue;
-      if (event.data.type === 'key') pressKey(event.data.key);
+      if (event.data.type === 'key') pressKey(event.data.key, frame);
       else onMessage(event.data, frame);
       return;
     }
@@ -304,11 +304,14 @@ BH.startDeck = async () => {
     render();
     view.root.scrollIntoView({ behavior: calm() ? 'instant' : 'smooth', inline: 'nearest', block: 'nearest' });
   }
+  function focusColumn(view) {
+    (view.panels.at(-1)?.frame || view.frame || view.root).focus({ preventScroll: true });
+  }
   function showColumn(id) {
     const view = views.get(id);
     if (!view) return;
     view.root.scrollIntoView({ behavior: calm() ? 'instant' : 'smooth', inline: 'center', block: 'nearest' });
-    view.root.focus({ preventScroll: true });
+    focusColumn(view);
     view.root.classList.add('is-focused');
     setTimeout(() => view.root.classList.remove('is-focused'), 900);
   }
@@ -451,6 +454,7 @@ BH.startDeck = async () => {
       gone.root.classList.add('is-leaving');
       setTimeout(() => { dropFrame(gone.frame); gone.root.remove(); }, calm() ? 0 : 180);
     }
+    focusColumn(view);
     return true;
   }
 
@@ -601,7 +605,18 @@ BH.startDeck = async () => {
         error.textContent = opts ? '' : problem;
         if (!opts) return;
         for (const frame of preview.querySelectorAll('iframe')) dropFrame(frame);
-        preview.replaceChildren(el('div', { class: 'bh-spinner' }), makeFrame({ role: 'preview', type, opts }, info.path(opts), 'Preview', () => {}));
+        const spinner = el('div', { class: 'bh-spinner', role: 'status', 'aria-label': 'Loading' });
+        const reveal = () => {
+          if (!frame.isConnected) return;
+          frame.classList.remove('is-loading');
+          spinner.remove();
+        };
+        const frame = makeFrame({ role: 'preview', type, opts }, info.path(opts), 'Preview', (message) => {
+          if (message.type === 'ready') reveal();
+        });
+        frame.classList.add('is-loading');
+        preview.replaceChildren(spinner, frame);
+        setTimeout(reveal, REVEAL_ANYWAY_AFTER);
       };
       pane.replaceChildren(
         el('form', { class: 'bh-add-form', onsubmit: (e) => { e.preventDefault(); if (info.needs === 'list') submit(); else showPreview(); } },
@@ -651,9 +666,15 @@ BH.startDeck = async () => {
   // --------------------------------------------------------------- keyboard
 
   let current = -1;
-  function pressKey(key) {
+  const columnIndexOf = (frame) => columns.findIndex((c) => {
+    const view = views.get(c.id);
+    return view && (frame ? (view.frame === frame || view.panels.some((p) => p.frame === frame)) : view.root.matches(':focus-within'));
+  });
+  function pressKey(key, fromFrame = null) {
     const dialog = document.querySelector('dialog[open]');
     if (dialog) { if (key === 'Escape') dialog.close(); return; }
+    const active = columnIndexOf(fromFrame);
+    if (active >= 0) current = active;
     const go = (i) => { if (columns[i]) { current = i; showColumn(columns[i].id); } };
     if (key === 'n') openCompose();
     else if (key === 's') openAddColumn('search');
@@ -664,7 +685,7 @@ BH.startDeck = async () => {
     else if (key === 'ArrowRight') go(Math.min(columns.length - 1, current + 1));
     else if (key === 'ArrowLeft') go(Math.max(0, current - 1));
     else if (key === 'Escape') {
-      const open = [...views.values()].find((v) => v.root.matches(':focus-within') && v.panels.length)
+      const open = (active >= 0 && views.get(columns[active].id)?.panels.length ? views.get(columns[active].id) : null)
         || [...views.values()].findLast((v) => v.panels.length);
       const options = [...views.values()].find((v) => !v.options.hidden);
       if (options) toggleOptions(options, false);
@@ -673,11 +694,12 @@ BH.startDeck = async () => {
     }
   }
   addEventListener('keydown', (event) => {
-    if (event.ctrlKey || event.metaKey || event.altKey || event.target.closest?.('input, textarea, select')) {
-      if (event.key === 'Escape') pressKey('Escape');
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.target.closest?.('input, textarea, select')) {
+      if (event.key === 'Escape' && !event.isComposing) pressKey('Escape');
       return;
     }
-    if (/^(?:[nsa?0-9]|Escape|ArrowLeft|ArrowRight)$/.test(event.key)) { event.preventDefault(); pressKey(event.key); }
+    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    if (/^(?:[nsa?0-9]|Escape|ArrowLeft|ArrowRight)$/.test(key)) { event.preventDefault(); pressKey(key); }
   });
 
   // ----------------------------------------------------------------- layout

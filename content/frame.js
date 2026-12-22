@@ -41,7 +41,7 @@ BH.startFrame = (ctx) => {
       const previous = opts;
       opts = state.columns.find((c) => c.id === ctx.id)?.opts || opts;
       if (ctx.type === 'home' && previous.timeline !== opts.timeline) homeTabDone = false;
-      if (ctx.type === 'home' && previous.order !== opts.order) homeOrderDone = false;
+      if (ctx.type === 'home' && previous.order !== opts.order) { homeOrderDone = false; homeOrderTries = 0; }
     }
     applySettings();
     schedule();
@@ -101,29 +101,47 @@ BH.startFrame = (ctx) => {
     return false;
   }
 
+  let homeOrderBusy = false;
+  let homeOrderTries = 0;
+  const needsHomeOrder = () => ctx.type === 'home' && !homeOrderDone && (opts.timeline || 'following') === 'following';
+
   // X can sort Following by popularity. TweetDeck was always newest first. The
   // choice lives in a menu on the active tab, and X remembers it, so do it once.
   async function pickHomeOrder() {
-    if (ctx.type !== 'home' || homeOrderDone || (opts.timeline || 'following') !== 'following') return;
-    homeOrderDone = true;
+    if (!needsHomeOrder() || homeOrderBusy) return;
     const wanted = opts.order || 'recent';
-    if (localStorage.getItem('bh.homeOrder') === wanted) return;
+    if (localStorage.getItem('bh.homeOrder') === wanted) { homeOrderDone = true; return; }
     const tab = homeTab();
     const trigger = tab?.matches('[aria-haspopup="menu"]') ? tab : tab?.querySelector('[aria-haspopup="menu"]');
-    if (!trigger) return;
-    trigger.click();
-    const items = await waitFor(() => {
-      const found = document.querySelectorAll('[role="menu"] [role="menuitemradio"]');
-      return found.length === 2 ? found : null;
-    }, 1500);
-    if (!items) return;
-    const item = items[wanted === 'recent' ? 0 : 1];
-    if (item.getAttribute('aria-checked') === 'true') {
-      item.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    } else {
-      item.click();
+    if (!trigger) {
+      homeOrderTries += 1;
+      if (homeOrderTries >= 12) homeOrderDone = true;
+      return;
     }
-    localStorage.setItem('bh.homeOrder', wanted);
+    homeOrderBusy = true;
+    try {
+      trigger.click();
+      const items = await waitFor(() => {
+        const found = document.querySelectorAll('[role="menu"] [role="menuitemradio"]');
+        return found.length === 2 ? found : null;
+      }, 1500);
+      if (!items) {
+        homeOrderTries += 4;
+        if (homeOrderTries >= 12) homeOrderDone = true;
+        return;
+      }
+      const item = items[wanted === 'recent' ? 0 : 1];
+      if (item.getAttribute('aria-checked') === 'true') {
+        item.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      } else {
+        item.click();
+      }
+      localStorage.setItem('bh.homeOrder', wanted);
+      homeOrderDone = true;
+    } finally {
+      homeOrderBusy = false;
+      if (needsHomeOrder()) schedule();
+    }
   }
 
   const waitFor = async (get, ms) => {
@@ -153,14 +171,17 @@ BH.startFrame = (ctx) => {
     const words = (opts.exclude || '').toLowerCase().split(',').map((w) => w.trim()).filter(Boolean);
     const strict = opts.mediaOnly || opts.noRetweets || words.length > 0;
     // Keeps X from paging endlessly when a filter hides most of what it loads.
-    root.toggleAttribute('data-bh-filtered', Boolean(strict));
+    if (root.hasAttribute('data-bh-filtered') !== Boolean(strict)) root.toggleAttribute('data-bh-filtered', Boolean(strict));
     for (const tweet of document.querySelectorAll(TWEET)) {
       const row = tweet.closest('li, [data-testid="cellInnerDiv"]') || tweet;
       let off = settings.hideAds && isAd(tweet);
       if (!off && strict && isTimeline) {
         off = (opts.mediaOnly && !hasMedia(tweet))
-          || (opts.noRetweets && isRetweet(tweet))
-          || (words.length > 0 && words.some((w) => tweet.innerText.toLowerCase().includes(w)));
+          || (opts.noRetweets && isRetweet(tweet));
+        if (!off && words.length > 0) {
+          const text = tweet.textContent.toLowerCase();
+          off = words.some((w) => text.includes(w));
+        }
       }
       if (row.hasAttribute('data-bh-off') !== Boolean(off)) row.toggleAttribute('data-bh-off', Boolean(off));
     }
@@ -216,8 +237,8 @@ BH.startFrame = (ctx) => {
       root.dataset.bhQuiet = '';
       button.click();
     }
-    const tweets = document.querySelectorAll(TWEET);
-    const key = tweets[0]?.dataset.href || tweets[0]?.querySelector('a[href*="/status/"]')?.getAttribute('href') || '';
+    const first = document.querySelector(TWEET);
+    const key = first?.dataset.href || first?.querySelector('a[href*="/status/"]')?.getAttribute('href') || '';
     if (key && key !== newest) {
       if (newest) say('fresh');
       newest = key;
@@ -372,14 +393,19 @@ BH.startFrame = (ctx) => {
     if (isTimeline) stream();
     if (ctx.role === 'lists') tidyLists();
     reportReady();
-    if (ctx.type === 'home' && !homeTabDone) schedule();
+    if (isTimeline && ctx.type === 'home' && (!homeTabDone || (needsHomeOrder() && !homeOrderBusy))) schedule();
   }
   function schedule() {
     if (!timer) timer = setTimeout(pass, Math.max(0, 200 - (performance.now() - last)));
   }
   new MutationObserver(schedule).observe(root, { childList: true, subtree: true });
   setInterval(schedule, 4000);
-  addEventListener('scroll', schedule, { passive: true });
+  if (isTimeline) {
+    let scrollTimer = 0;
+    addEventListener('scroll', () => {
+      if (!scrollTimer) scrollTimer = setTimeout(() => { scrollTimer = 0; if (document.body) stream(); }, 150);
+    }, { passive: true });
+  }
 
   // ----------------------------------------------------------------- clicks
 
@@ -475,10 +501,17 @@ BH.startFrame = (ctx) => {
       if (path) { event.preventDefault(); event.stopImmediatePropagation(); say('open', { path }); }
       return;
     }
-    if (DECK_KEYS.has(event.key) && !dialogOpen()) {
+    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    if (key === 'r' && ctx.role !== 'compose' && !dialogOpen()) {
+      const host = el?.closest('[data-href], [data-testid="tweet"]');
+      const id = (host ? tweetPath(host) : (ctx.role === 'detail' ? location.pathname : ''))?.match(/\/status\/(\d+)/)?.[1];
+      if (id) { event.preventDefault(); event.stopImmediatePropagation(); say('compose', { replyTo: id }); }
+      return;
+    }
+    if (DECK_KEYS.has(key) && !dialogOpen()) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      say('key', { key: event.key });
+      say('key', { key });
     }
   }, true);
 

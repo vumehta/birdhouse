@@ -59,7 +59,7 @@ BH.internalPath = (href) => {
   if (!/^(?:(?:www|m|mobile)\.)?(?:x|twitter)\.com$/.test(url.hostname)) return null;
   url.searchParams.delete('launch_app_store');
   url.searchParams.delete('ct');
-  return url.pathname + url.search;
+  return url.pathname.replace(/^\/+/, '/') + url.search;
 };
 
 // First path segments that are X's own pages and not somebody's handle.

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Birdhouse – classic columns for X",
   "short_name": "Birdhouse",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Turns x.com into a multi-column deck that looks and works like TweetDeck did before 2022.",
   "minimum_chrome_version": "120",
   "icons": {
