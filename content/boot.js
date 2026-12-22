@@ -10,12 +10,7 @@
     try { value === null ? store.removeItem(key) : store.setItem(key, value); } catch { /* storage blocked */ }
   };
 
-  if (window !== window.top) {
-    let insideDeck = false;
-    try { insideDeck = window.top.document.documentElement.dataset.bh === 'deck'; } catch { /* another site */ }
-    if (insideDeck && window.name.startsWith('bh:')) BH.startFrame(JSON.parse(window.name.slice(3)));
-    return;
-  }
+  if (window !== window.top) return;
 
   const param = new URLSearchParams(location.search).get('deck');
   if (param === '0') write(sessionStorage, 'bh.classic', '1');

@@ -3,6 +3,9 @@
 // DOM processing, zero full-DOM sweeps, and zero forced reflows.
 //
 // ctx = { role: 'column' | 'preview' | 'detail' | 'compose' | 'lists', id, type, opts, settings }
+(() => {
+if (window === window.top) return;
+
 BH.startFrame = (ctx) => {
   const root = document.documentElement;
   const say = (type, data = {}) => window.parent.postMessage({ bh: 1, type, ...data }, location.origin);
@@ -903,3 +906,12 @@ BH.startFrame = (ctx) => {
     schedule();
   }
 };
+
+let insideDeck = false;
+try { insideDeck = window.top.document.documentElement.dataset.bh === 'deck'; } catch { /* another site */ }
+if (insideDeck && window.name.startsWith('bh:')) {
+  let ctx = null;
+  try { ctx = JSON.parse(window.name.slice(3)); } catch { /* malformed */ }
+  if (ctx) BH.startFrame(ctx);
+}
+})();

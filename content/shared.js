@@ -1,6 +1,9 @@
 // Shared by the deck page and every column frame. All content scripts of this
 // extension run in one isolated world per frame, so BH is invisible to X's code.
-globalThis.BH = globalThis.BH || {};
+(() => {
+  if (globalThis.BH?._shared) return;
+  const BH = (globalThis.BH = globalThis.BH || {});
+  BH._shared = true;
 
 BH.DEFAULT_SETTINGS = {
   theme: 'dark',        // 'dark' | 'light'
@@ -194,3 +197,4 @@ BH.mediaUrl = (url, size = 'small') => {
   } catch { /* keep original */ }
   return url;
 };
+})();
