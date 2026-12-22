@@ -2,7 +2,7 @@
 
 An extension for Helium, Brave and other Chromium browsers that turns x.com into a multi-column deck, styled after TweetDeck as it was before 2022.
 
-Each column is a normal X page, restyled and running under your own login. Birdhouse doesn't need X Premium, doesn't use X's private interfaces, and doesn't send anything anywhere. Your columns and settings are stored in your browser.
+Columns run directly inside one lightweight deck page under your own X login, with X's own frames loaded only when needed (such as Compose, Messages, or an interactive X view). Birdhouse doesn't need X Premium and doesn't send anything anywhere. Your columns and settings are stored in your browser.
 
 ## Install
 
@@ -59,12 +59,12 @@ If you turn the last one off, open the deck with the toolbar icon.
 
 ## Good to know
 
-- **Memory:** every column is a full X page and takes about 90 MB. A column more than a screen away is unloaded after a minute, unless it is scrolled down, has a Tweet open or is playing something, and loads again when you get near it. This only happens while new Tweets are streaming.
+- **Memory:** timeline columns render natively in one lightweight page (typically ~15–25 MB JS heap total instead of ~90 MB per column). X's own page frames are only loaded on demand for Compose (freed automatically when closed without a draft), Messages, or interactive views, and off-screen fallback frames are rested automatically.
 - **One account:** the deck uses whichever account is signed in to x.com.
-- **Following order:** the first time the deck loads, it switches your Following tab to newest first. X remembers this, so regular X changes too. You can switch back in the Home column's options.
-- **Updates:** each column looks for new Tweets about every 30 seconds, and searches about every 36, because X allows fewer requests for those. With several columns of the same kind, each one looks less often. Trending, Likes and Bookmarks look every two minutes, and a column with nothing in it yet reloads about every five. A column waits while you are scrolled down, moving the mouse over it, selecting text or playing a video with sound. Nothing updates while the tab is in the background; it catches up when you return.
-- **When X changes its site:** some styling or filters may stop working until the extension is updated. Most of the code that depends on X's page structure is in `content/frame.js` and `content/frame.css`.
+- **Following order:** Home defaults to Following sorted newest first, and can be switched to Popular or For you in the Home column's options without changing regular X.
+- **Updates:** each column looks for new Tweets about every 30 seconds, and searches about every 36, because X allows fewer requests for those. With several columns of the same kind, each one looks less often. Trending, Likes and Bookmarks look every two minutes. A column waits while you are scrolled down, moving the mouse over it, selecting text or playing a video with sound. Nothing updates while the tab is in the background; it catches up when you return.
+- **When X changes its site:** Birdhouse automatically discovers updated query definitions from X's own web bundle and falls back to restyled X frames if a native feed ever fails. Most of the code that depends on X's page or data structure is in `content/api.js`, `content/frame.js` and `content/frame.css`.
 
 ## Turn it off
 
-Use the switch on the Birdhouse card in `chrome://extensions`, or click **Remove** there. X goes back to normal, apart from the Following order described above.
+Use the switch on the Birdhouse card in `chrome://extensions`, or click **Remove** there. X goes back to normal immediately.

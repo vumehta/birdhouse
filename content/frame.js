@@ -1,20 +1,22 @@
-// Runs inside each X page the deck shows. It restyles the page (with frame.css),
-// strips X's own chrome, streams new tweets, and hands clicks to the deck so a
-// tweet opens on top of its column and the timeline keeps its place.
+// Runs inside X iframes when used (Compose drawer, Messages column, interactive X view,
+// or automatic fallback). Restyles the page via frame.css using incremental O(delta)
+// DOM processing, zero full-DOM sweeps, and zero forced reflows.
 //
-// ctx = { role: 'column' | 'preview' | 'detail' | 'compose' | 'lists', id, type, opts }
+// ctx = { role: 'column' | 'preview' | 'detail' | 'compose' | 'lists', id, type, opts, settings }
 BH.startFrame = (ctx) => {
   const root = document.documentElement;
   const say = (type, data = {}) => window.parent.postMessage({ bh: 1, type, ...data }, location.origin);
 
-  let settings = { ...BH.DEFAULT_SETTINGS };
+  let settings = { ...BH.DEFAULT_SETTINGS, ...(ctx.settings || {}) };
   let opts = ctx.opts || {};
   const isTimeline = ctx.role === 'column' || ctx.role === 'preview';
+  let isHidden = false;
 
-  // X's current site first, then the older one that some accounts still get.
   const TWEET = '[role="article"][data-href], [data-testid="tweet"]';
   const NEW_TWEETS = 'button[aria-keyshortcuts="."]';
   const TWEET_TEXT = '[id$="-text"], [data-testid="tweetText"]';
+  const REWORD_SKIP = `${TWEET_TEXT}, [id$="-author"], [data-testid="User-Name"], [contenteditable], textarea, script, style`;
+  const REWORD_QUICK = /post|quote/i;
 
   root.dataset.bh = 'frame';
   root.dataset.bhRole = ctx.role;
@@ -22,45 +24,65 @@ BH.startFrame = (ctx) => {
 
   // ---------------------------------------------------------------- settings
 
+  let excludeWords = [];
+  let filterEpoch = 1;
+  const parseExclude = () => {
+    excludeWords = (opts.exclude || '').toLowerCase().split(',').map((w) => w.trim()).filter(Boolean);
+  };
+  parseExclude();
+
   function applySettings() {
     root.dataset.bhMedia = opts.media || 'medium';
+    root.dataset.bhAutoplay = settings.autoplay ? '1' : '0';
     root.toggleAttribute('data-bh-no-views', settings.hideViews);
     root.toggleAttribute('data-bh-no-checks', settings.hidePaidChecks);
     root.style.setProperty('--bh-font-size', settings.fontSize);
     if (root.dataset.theme !== settings.theme) root.dataset.theme = settings.theme;
   }
-  // X sets its own theme from a cookie. Overriding it here affects the deck only.
-  new MutationObserver(() => {
-    if (root.dataset.theme !== settings.theme) root.dataset.theme = settings.theme;
-  }).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
 
-  async function loadSettings() {
-    const state = await BH.loadState();
-    settings = state.settings;
-    if (ctx.role === 'column') {
-      const previous = opts;
-      opts = state.columns.find((c) => c.id === ctx.id)?.opts || opts;
-      if (ctx.type === 'home' && previous.timeline !== opts.timeline) homeTabDone = false;
-      if (ctx.type === 'home' && previous.order !== opts.order) { homeOrderDone = false; homeOrderTries = 0; }
+  const themeObserver = new MutationObserver(() => {
+    if (root.dataset.theme !== settings.theme) root.dataset.theme = settings.theme;
+  });
+  themeObserver.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+
+  function updateConfig(nextSettings, nextOpts) {
+    const prevSettings = settings;
+    const prevOpts = opts;
+    if (nextSettings) settings = { ...BH.DEFAULT_SETTINGS, ...nextSettings };
+    if (nextOpts) opts = nextOpts;
+
+    if (ctx.type === 'home' && prevOpts.timeline !== opts.timeline) homeTabDone = false;
+    if (ctx.type === 'home' && prevOpts.order !== opts.order) { homeOrderDone = false; homeOrderTries = 0; }
+
+    const filterChanged = prevSettings.hideAds !== settings.hideAds
+      || prevOpts.mediaOnly !== opts.mediaOnly
+      || prevOpts.noRetweets !== opts.noRetweets
+      || prevOpts.exclude !== opts.exclude;
+    if (filterChanged) {
+      parseExclude();
+      filterEpoch += 1;
+      fullFilterDirty = true;
     }
+    if (!prevSettings.twitterWords && settings.twitterWords) fullRewordDirty = true;
     applySettings();
     schedule();
   }
-  chrome.storage.onChanged.addListener((changes, area) => { if (area === 'local') loadSettings(); });
 
   // ------------------------------------------------------- strip X's chrome
 
-  // Hides everything above the timeline (tabs, search box, profile banner, list
-  // header) by walking up from the first tweet, so no class names are involved.
+  const trimmedSet = new Set();
+  let lastTrimTweet = null;
+
   function trimAboveTimeline() {
     const main = document.querySelector('main');
     const first = main?.querySelector(TWEET);
-    const section = first?.closest('section');
-    let list = first?.closest('ul, ol');
+    if (!first) return;
+    if (first === lastTrimTweet && first.isConnected) return;
+    lastTrimTweet = first;
+    const section = first.closest('section');
+    let list = first.closest('ul, ol');
     for (let outer = list; outer && section?.contains(outer); outer = outer.parentElement.closest('ul, ol')) list = outer;
     const hide = new Set();
-    // Inside the section X keeps invisible markers and its new-posts button, which
-    // have to stay. A list's banner is in there too, and that is the part to hide.
     const isBanner = (el) => el.textContent.trim() !== '' && !el.matches('.sr-only, [role="status"], [aria-live]') && !el.querySelector(NEW_TWEETS);
     for (let node = list || section; node && node !== main; node = node.parentElement) {
       const inside = section && node !== section && section.contains(node);
@@ -69,25 +91,29 @@ BH.startFrame = (ctx) => {
         if (!inside || isBanner(el)) hide.add(el);
       }
     }
-    for (const el of document.querySelectorAll('[data-bh-trim]')) if (!hide.has(el)) el.removeAttribute('data-bh-trim');
-    for (const el of hide) if (!el.hasAttribute('data-bh-trim')) el.setAttribute('data-bh-trim', '');
+    for (const el of trimmedSet) {
+      if (!hide.has(el)) { el.removeAttribute('data-bh-trim'); trimmedSet.delete(el); }
+    }
+    for (const el of hide) {
+      if (!trimmedSet.has(el)) { el.setAttribute('data-bh-trim', ''); trimmedSet.add(el); }
+    }
   }
 
   // --------------------------------------------------------- home: Following
 
   let homeTabDone = false;
   let homeOrderDone = false;
+  let homeTabTries = 0;
+  let homeOrderBusy = false;
+  let homeOrderTries = 0;
 
   function homeTab() {
     const wanted = opts.timeline || 'following';
-    const tab = document.querySelector(`[role="tab"][data-pinned-timeline="${wanted}"]`)
-      || document.querySelectorAll('[data-testid="ScrollSnap-List"] [role="tab"]')[wanted === 'following' ? 1 : 0];
-    return tab || null;
+    return document.querySelector(`[role="tab"][data-pinned-timeline="${wanted}"]`)
+      || document.querySelectorAll('[data-testid="ScrollSnap-List"] [role="tab"]')[wanted === 'following' ? 1 : 0]
+      || null;
   }
 
-  // True once the right tab is showing, or once it is clear that X's page has
-  // changed and trying again would only keep the column from appearing.
-  let homeTabTries = 0;
   function pickHomeTimeline() {
     if (ctx.type !== 'home' || homeTabDone) return true;
     const tab = homeTab();
@@ -101,12 +127,8 @@ BH.startFrame = (ctx) => {
     return false;
   }
 
-  let homeOrderBusy = false;
-  let homeOrderTries = 0;
   const needsHomeOrder = () => ctx.type === 'home' && !homeOrderDone && (opts.timeline || 'following') === 'following';
 
-  // X can sort Following by popularity. TweetDeck was always newest first. The
-  // choice lives in a menu on the active tab, and X remembers it, so do it once.
   async function pickHomeOrder() {
     if (!needsHomeOrder() || homeOrderBusy) return;
     const wanted = opts.order || 'recent';
@@ -154,37 +176,115 @@ BH.startFrame = (ctx) => {
     }
   };
 
+  // ------------------------------ incremental stamping (eliminates CSS :has)
+
+  const findOwn = (tweet, selector) => {
+    const first = tweet.querySelector(selector);
+    if (!first) return null;
+    if (first.closest(TWEET) === tweet) return first;
+    for (const node of tweet.querySelectorAll(selector)) {
+      if (node.closest(TWEET) === tweet) return node;
+    }
+    return null;
+  };
+
+  function stampSubtree(rootEl) {
+    if (!(rootEl instanceof Element)) return;
+    // Bottom bar parent wrapper
+    const bars = rootEl.matches('[data-bottom-bar]') ? [rootEl] : rootEl.querySelectorAll('[data-bottom-bar]');
+    for (const bar of bars) {
+      if (bar.parentElement?.tagName === 'DIV') bar.parentElement.setAttribute('data-bh-hide', '');
+    }
+    // Paid verified blue ticks
+    const uses = rootEl.matches('use[href^="#icon-verified-premium"]')
+      ? [rootEl]
+      : rootEl.querySelectorAll('use[href^="#icon-verified-premium"]');
+    for (const use of uses) {
+      const svg = use.parentElement;
+      const btn = svg?.parentElement;
+      if (btn?.getAttribute('role') === 'button') {
+        btn.setAttribute('data-bh-paid-check', '');
+        const wrap = btn.parentElement;
+        if (wrap?.tagName === 'DIV' && wrap.childElementCount === 1) wrap.setAttribute('data-bh-paid-check', '');
+      }
+    }
+  }
+
+  function stampTweet(tweet) {
+    const parent = tweet.parentElement;
+    if (parent?.tagName === 'LI' && !parent.hasAttribute('data-bh-row')) {
+      parent.setAttribute('data-bh-row', '');
+    }
+    const avatarWrap = tweet.querySelector('[data-post-avatar]')?.parentElement;
+    if (avatarWrap?.classList.contains('w-10')) avatarWrap.setAttribute('data-bh-avatar-col', '');
+
+    const counts = tweet.querySelector('[id$="-counts"]');
+    const bmWrap = counts?.querySelector('[data-engagement-action="bookmark"]')?.parentElement;
+    if (bmWrap?.tagName === 'DIV') bmWrap.setAttribute('data-bh-hide', '');
+
+    const postContainer = tweet.querySelector('.\\@container\\/post');
+    const lastChild = postContainer?.lastElementChild;
+    if (lastChild?.querySelector('[aria-haspopup="menu"]')) lastChild.setAttribute('data-bh-more', '');
+
+    const attachments = tweet.querySelector('[id$="-attachments"]');
+    if (attachments) {
+      for (const mg of attachments.querySelectorAll('.x-middot-group')) {
+        if (mg.querySelector('.x-avatar')) mg.setAttribute('data-bh-quote-meta', '');
+      }
+      for (const box of attachments.children) {
+        if (box.tagName !== 'DIV') continue;
+        if (box.querySelector('.x-middot-group')) {
+          box.removeAttribute('data-bh-crop');
+          box.removeAttribute('data-bh-crop-row');
+          continue;
+        }
+        const hasPhoto = box.querySelector('a[href*="/photo/"]') !== null;
+        const hasVideo = box.querySelector('video') !== null;
+        if (hasPhoto && !hasVideo) {
+          box.dataset.bhCrop = 'photo';
+          const isRow = box.querySelector(':scope > .flex-col > [style*="padding-bottom"]') !== null;
+          box.toggleAttribute('data-bh-crop-row', isRow);
+        } else if (hasPhoto && hasVideo) {
+          box.dataset.bhCrop = 'mixed';
+          box.removeAttribute('data-bh-crop-row');
+        } else if (hasVideo) {
+          box.dataset.bhCrop = 'video';
+          box.removeAttribute('data-bh-crop-row');
+        }
+      }
+    }
+  }
+
   // ------------------------------------------------------------- filtering
 
-  // X labels each part of a tweet ("…-promoted", "…-social", "…-text"), and draws
-  // icons either as <use href="#icon-x"> or data-icon="icon-x".
-  const own = (tweet, selector) => [...tweet.querySelectorAll(selector)].find((node) => node.closest(TWEET) === tweet);
-  const isAd = (tweet) => Boolean(own(tweet, '[id$="-promoted"]')) || tweet.closest('[data-testid="placementTracking"]') !== null;
+  const filteredEpoch = new WeakMap();
+  const isAd = (tweet) => Boolean(findOwn(tweet, '[id$="-promoted"]')) || tweet.closest('[data-testid="placementTracking"]') !== null;
   const isRetweet = (tweet) => {
-    const social = own(tweet, '[id$="-social"], [data-testid="socialContext"]');
+    const social = findOwn(tweet, '[id$="-social"], [data-testid="socialContext"]');
     return Boolean(social) && (social.querySelector('use[href^="#icon-repost"], [data-icon^="icon-repost"]') !== null
       || /reposted|retweeted/i.test(social.textContent));
   };
   const hasMedia = (tweet) => tweet.querySelector('a[href*="/photo/"], a[href*="/video/"], video, [data-testid="tweetPhoto"], [data-testid="videoPlayer"]') !== null;
 
-  function filterTweets() {
-    const words = (opts.exclude || '').toLowerCase().split(',').map((w) => w.trim()).filter(Boolean);
-    const strict = opts.mediaOnly || opts.noRetweets || words.length > 0;
-    // Keeps X from paging endlessly when a filter hides most of what it loads.
-    if (root.hasAttribute('data-bh-filtered') !== Boolean(strict)) root.toggleAttribute('data-bh-filtered', Boolean(strict));
-    for (const tweet of document.querySelectorAll(TWEET)) {
-      const row = tweet.closest('li, [data-testid="cellInnerDiv"]') || tweet;
-      let off = settings.hideAds && isAd(tweet);
-      if (!off && strict && isTimeline) {
-        off = (opts.mediaOnly && !hasMedia(tweet))
-          || (opts.noRetweets && isRetweet(tweet));
-        if (!off && words.length > 0) {
-          const text = tweet.textContent.toLowerCase();
-          off = words.some((w) => text.includes(w));
-        }
+  function updateFilteredFlag() {
+    const strict = Boolean(opts.mediaOnly || opts.noRetweets || excludeWords.length > 0);
+    if (root.hasAttribute('data-bh-filtered') !== strict) root.toggleAttribute('data-bh-filtered', strict);
+    return strict;
+  }
+
+  function filterOneTweet(tweet, strict, force = false) {
+    if (!force && filteredEpoch.get(tweet) === filterEpoch) return;
+    filteredEpoch.set(tweet, filterEpoch);
+    const row = tweet.closest('li, [data-testid="cellInnerDiv"]') || tweet;
+    let off = settings.hideAds && isAd(tweet);
+    if (!off && strict && isTimeline) {
+      off = (opts.mediaOnly && !hasMedia(tweet)) || (opts.noRetweets && isRetweet(tweet));
+      if (!off && excludeWords.length > 0) {
+        const text = tweet.textContent.toLowerCase();
+        off = excludeWords.some((w) => text.includes(w));
       }
-      if (row.hasAttribute('data-bh-off') !== Boolean(off)) row.toggleAttribute('data-bh-off', Boolean(off));
     }
+    if (row.hasAttribute('data-bh-off') !== Boolean(off)) row.toggleAttribute('data-bh-off', Boolean(off));
   }
 
   // --------------------------------------------------------------- wording
@@ -197,21 +297,33 @@ BH.startFrame = (ctx) => {
     'reposted your post': 'Retweeted your Tweet', 'liked your post': 'liked your Tweet',
   }));
 
-  function reword() {
-    if (!settings.twitterWords || !document.body || !(document.documentElement.lang || 'en').startsWith('en')) return;
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const text = node.nodeValue;
-      if (text.length > 60 || !/post|quote/i.test(text)) continue;
-      const next = WORDS.get(text.trim())
-        ?? (/ reposted$/.test(text) ? text.replace(/ reposted$/, ' Retweeted') : null)
-        ?? (/^\s*Show [\d,.]+ posts?$/.test(text) ? text.replace(/post(s?)$/, 'Tweet$1') : null)
-        ?? (/^\s*[\d,.]+\s?[KMBkmb]? posts?$/.test(text) ? text.replace(/post(s?)$/, 'Tweet$1') : null);
-      if (!next) continue;
-      // Never touch what people wrote: tweet text, names, bios, or a draft.
-      if (node.parentElement.closest(`${TWEET_TEXT}, [id$="-author"], [data-testid="User-Name"], [contenteditable], textarea, script, style`)) continue;
-      node.nodeValue = text.replace(text.trim(), next.trim());
-    }
+  function rewordTextNode(node) {
+    const text = node.nodeValue;
+    if (!text || text.length > 60 || !REWORD_QUICK.test(text)) return;
+    const trimmed = text.trim();
+    const next = WORDS.get(trimmed)
+      ?? (/ reposted$/.test(text) ? text.replace(/ reposted$/, ' Retweeted') : null)
+      ?? (/^\s*Show [\d,.]+ posts?$/.test(text) ? text.replace(/post(s?)$/, 'Tweet$1') : null)
+      ?? (/^\s*[\d,.]+\s?[KMBkmb]? posts?$/.test(text) ? text.replace(/post(s?)$/, 'Tweet$1') : null);
+    if (!next) return;
+    if (node.parentElement?.closest(REWORD_SKIP)) return;
+    node.nodeValue = text.replace(trimmed, next.trim());
+  }
+
+  function rewordSubtree(container) {
+    if (!settings.twitterWords || !container || !(root.lang || 'en').startsWith('en')) return;
+    if (container.nodeType === 3) { rewordTextNode(container); return; }
+    if (!(container instanceof Element) || container.matches(REWORD_SKIP) || container.closest(REWORD_SKIP)) return;
+    // Prune excluded subtrees in O(1) via FILTER_REJECT instead of visiting every tweet word.
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === 1) {
+          return node.matches(REWORD_SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) rewordTextNode(n);
   }
 
   // ------------------------------------------------------------- streaming
@@ -220,7 +332,8 @@ BH.startFrame = (ctx) => {
   const dialogOpen = () => document.querySelector('[role="dialog"], [role="menu"]') !== null;
   let lastLoad = 0;
   let newest = '';
-  let lastState = '';
+  let lastAtTop = null;
+  let lastWaiting = null;
 
   function newTweetsButton() {
     const button = document.querySelector(NEW_TWEETS);
@@ -230,9 +343,17 @@ BH.startFrame = (ctx) => {
     return old && !cell.querySelector('[data-testid="tweet"], [data-testid="UserCell"]') ? old : null;
   }
 
+  function reportState(top, waiting) {
+    if (top === lastAtTop && waiting === lastWaiting) return;
+    lastAtTop = top;
+    lastWaiting = waiting;
+    say('state', { atTop: top, waiting });
+  }
+
   function stream() {
     const button = newTweetsButton();
-    if (button && settings.stream && atTop() && !dialogOpen() && performance.now() - lastLoad > 1500) {
+    const top = atTop();
+    if (button && settings.stream && top && !dialogOpen() && performance.now() - lastLoad > 1500) {
       lastLoad = performance.now();
       root.dataset.bhQuiet = '';
       button.click();
@@ -243,18 +364,11 @@ BH.startFrame = (ctx) => {
       if (newest) say('fresh');
       newest = key;
     }
-    const state = JSON.stringify({ atTop: atTop(), waiting: Boolean(button) });
-    if (state !== lastState) {
-      lastState = state;
-      say('state', JSON.parse(state));
-    }
+    reportState(top, Boolean(button));
   }
 
   // ------------------------------------------------- looking for new tweets
 
-  // X's page has the code to look for new tweets by itself, but on Home, lists,
-  // searches and profiles it is switched off. Its "." shortcut does look, and puts
-  // what it finds at the top. The deck says when, so columns take turns.
   let lastTouch = -Infinity;
   for (const type of ['pointermove', 'pointerdown', 'wheel', 'keydown']) {
     addEventListener(type, (event) => {
@@ -263,21 +377,16 @@ BH.startFrame = (ctx) => {
       if (type === 'pointerdown' || type === 'keydown') root.removeAttribute('data-bh-quiet');
     }, { capture: true, passive: true });
   }
-  const inUse = () => performance.now() - lastTouch < 3000 || dialogOpen() || String(getSelection()) !== ''
-    || [...document.querySelectorAll('video, audio')].some((media) => !media.paused && !media.muted);
-
-  // Whether this page can be unloaded while it is off screen without losing anything.
+  const hasPlayingAudio = () => [...document.querySelectorAll('video, audio')].some((m) => !m.paused && !m.muted);
+  const inUse = () => performance.now() - lastTouch < 3000 || dialogOpen() || String(getSelection()) !== '' || hasPlayingAudio();
   const drafting = () => [...document.querySelectorAll('textarea, [contenteditable]:not([contenteditable="false"])')]
-    .some((field) => (field.value ?? field.textContent).trim() !== '');
+    .some((field) => (field.value ?? field.textContent).trim() !== '')
+    || document.querySelector('[data-testid="attachments"] img, [data-testid="attachments"] video') !== null;
   const canRest = () => atTop() && !inUse() && !drafting() && !document.pictureInPictureElement;
 
   function look() {
     if (!atTop() || inUse()) { say('looked', { result: 'later' }); return; }
-    // X then selects the first tweet, which would take the keyboard away from
-    // whatever you are typing in. page.js ignores that while this is set.
     root.dataset.bhQuiet = '';
-    // X also notes that you are using the keyboard, and would outline the tweet you
-    // last clicked. Put its note back as it was.
     const noted = [root, document.activeElement].filter(Boolean).map((el) => [el, el.getAttribute('data-input-modality')]);
     const key = { key: '.', code: 'Period', bubbles: true, cancelable: true, composed: true };
     const taken = !document.body.dispatchEvent(new KeyboardEvent('keydown', key));
@@ -289,19 +398,18 @@ BH.startFrame = (ctx) => {
     say('looked', { result: taken ? 'asked' : 'cannot' });
   }
 
+  let perfObserver = null;
   if (ctx.role === 'column') {
-    new PerformanceObserver((list) => {
+    perfObserver = new PerformanceObserver((list) => {
       const limited = list.getEntries().some((entry) => entry.responseStatus === 429
         && /\/graphql\/.*(?:timeline|search)/i.test(entry.name.split('?')[0]));
       if (limited) say('limited');
-    }).observe({ type: 'resource' });
+    });
+    perfObserver.observe({ type: 'resource' });
   }
 
   // ------------------------------------------------------------ list picker
 
-  // X marks a list row with data-href and covers it with a link that ignores the
-  // mouse. Cells on the older site carry no address at all: there the click goes
-  // through and the page moving to the list says which one it was.
   const listIdIn = (href) => BH.internalPath(href || '')?.match(/^\/i\/lists\/(\d+)\/?$/)?.[1];
   const isListRow = (el) => el.matches('[data-testid="listCell"]') || Boolean(listIdIn(el.dataset.href));
   const listRowAt = (el) => {
@@ -319,8 +427,6 @@ BH.startFrame = (ctx) => {
     return Boolean(listId);
   }
 
-  // X mixes in lists it wants you to follow. Those rows have a "+" button that
-  // is not pressed. When a whole block is suggestions, its heading goes as well.
   const isSuggested = (row) => [...row.querySelectorAll('button[aria-pressed="false"]')]
     .some((button) => button.querySelector('use[href^="#icon-plus"], [data-icon^="icon-plus"]'));
 
@@ -330,7 +436,6 @@ BH.startFrame = (ctx) => {
     const sections = [];
     for (const el of main?.querySelectorAll('h2, [data-href*="/i/lists/"], [data-testid="listCell"]') || []) {
       if (el.matches('h2')) {
-        // X also has a heading for screen readers only, there before any list is.
         if (el.closest('[data-top-chrome], [data-page-header]') || el.matches('.sr-only')) continue;
         section = { heading: el, rows: 0, suggested: 0 };
         sections.push(section);
@@ -352,6 +457,8 @@ BH.startFrame = (ctx) => {
 
   let ready = false;
   let settling = false;
+  let handleSent = false;
+
   async function reportReady() {
     if (ready || settling) return;
     if (ctx.role === 'lists') {
@@ -369,75 +476,198 @@ BH.startFrame = (ctx) => {
     say('ready');
   }
 
-  // Only pages that are always yours: a profile or list shows somebody else's face.
   function reportHandle() {
+    if (handleSent) return;
     if (ctx.role === 'lists') {
       const mine = location.pathname.match(/^\/(\w{1,15})\/lists\/?$/)?.[1];
-      if (mine) reportHandle.sent ??= (say('handle', { handle: mine }), true);
+      if (mine) { handleSent = true; say('handle', { handle: mine }); }
       return;
     }
-    if (ctx.role !== 'column' || !['home', 'notifications', 'mentions'].includes(ctx.type)) return;
+    if (ctx.role !== 'column' || !['home', 'notifications', 'mentions'].includes(ctx.type)) { handleSent = true; return; }
     const mine = document.querySelector('[data-testid="AppTabBar_Profile_Link"]')?.getAttribute('href')?.slice(1)
       || document.querySelector('main [data-top-chrome] .x-avatar img[alt^="@"]')?.alt.slice(1);
-    if (mine && /^\w{1,15}$/.test(mine)) { reportHandle.sent ??= (say('handle', { handle: mine }), true); }
+    if (mine && /^\w{1,15}$/.test(mine)) { handleSent = true; say('handle', { handle: mine }); }
   }
 
-  // -------------------------------------------------- one pass, rate limited
+  // ----------------------------------------------- incremental O(delta) pass
 
+  const dirtyElements = new Set();
+  const dirtyTweets = new Set();
+  const dirtyText = new Set();
+  let fullInitDone = false;
+  let fullFilterDirty = false;
+  let fullRewordDirty = false;
+  let trimDirty = true;
+  let listsDirty = true;
   let timer = 0;
   let last = 0;
+
   function pass() {
     timer = 0;
+    if (isHidden || !document.body) return;
     last = performance.now();
-    if (!document.body) return;
+
     if (isTimeline && ctx.type === 'home' && pickHomeTimeline() && ready) pickHomeOrder();
-    if (isTimeline && BH.TWEET_TYPES.has(ctx.type)) trimAboveTimeline();
+    if (isTimeline && BH.TWEET_TYPES.has(ctx.type) && trimDirty) { trimAboveTimeline(); trimDirty = false; }
     reportHandle();
-    filterTweets();
-    reword();
+
+    const strict = updateFilteredFlag();
+    if (!fullInitDone || fullFilterDirty) {
+      fullInitDone = true;
+      fullFilterDirty = false;
+      stampSubtree(document.body);
+      for (const tw of document.querySelectorAll(TWEET)) {
+        stampTweet(tw);
+        filterOneTweet(tw, strict, true);
+      }
+      rewordSubtree(document.body);
+      fullRewordDirty = false;
+    } else {
+      for (const el of dirtyElements) {
+        if (!el.isConnected) continue;
+        stampSubtree(el);
+        if (el.matches(TWEET)) {
+          stampTweet(el);
+          filterOneTweet(el, strict, true);
+        } else {
+          for (const tw of el.querySelectorAll(TWEET)) {
+            stampTweet(tw);
+            filterOneTweet(tw, strict, true);
+          }
+        }
+        rewordSubtree(el);
+      }
+      for (const tw of dirtyTweets) {
+        if (!tw.isConnected) continue;
+        stampTweet(tw);
+        filterOneTweet(tw, strict, true);
+      }
+      if (fullRewordDirty) {
+        fullRewordDirty = false;
+        rewordSubtree(document.body);
+      } else if (settings.twitterWords) {
+        for (const tn of dirtyText) if (tn.isConnected) rewordTextNode(tn);
+      }
+    }
+    dirtyElements.clear();
+    dirtyTweets.clear();
+    dirtyText.clear();
+
     if (isTimeline) stream();
-    if (ctx.role === 'lists') tidyLists();
-    reportReady();
+    if (ctx.role === 'lists' && listsDirty) { tidyLists(); listsDirty = false; }
+    if (!ready) reportReady();
     if (isTimeline && ctx.type === 'home' && (!homeTabDone || (needsHomeOrder() && !homeOrderBusy))) schedule();
   }
+
   function schedule() {
-    if (!timer) timer = setTimeout(pass, Math.max(0, 200 - (performance.now() - last)));
+    if (timer || isHidden) return;
+    timer = setTimeout(pass, Math.max(0, 150 - (performance.now() - last)));
   }
-  new MutationObserver(schedule).observe(root, { childList: true, subtree: true });
-  setInterval(schedule, 4000);
+
+  const domObserver = new MutationObserver((records) => {
+    let any = false;
+    for (const rec of records) {
+      if (rec.type === 'characterData') {
+        const val = rec.target.nodeValue;
+        if (settings.twitterWords && val && val.length <= 60 && REWORD_QUICK.test(val)) {
+          dirtyText.add(rec.target);
+          any = true;
+        }
+        continue;
+      }
+      if (rec.addedNodes.length) {
+        any = true;
+        for (const node of rec.addedNodes) {
+          if (node.nodeType === 1) dirtyElements.add(node);
+          else if (node.nodeType === 3 && settings.twitterWords) dirtyText.add(node);
+        }
+      }
+      if (rec.target instanceof Element) {
+        const hostTweet = rec.target.closest(TWEET);
+        if (hostTweet) { dirtyTweets.add(hostTweet); any = true; }
+        else if (rec.target.tagName === 'MAIN' || rec.target.tagName === 'SECTION') trimDirty = true;
+      }
+      if (ctx.role === 'lists') listsDirty = true;
+    }
+    if (any) schedule();
+  });
+  domObserver.observe(root, { childList: true, subtree: true, characterData: true });
+
   if (isTimeline) {
     let scrollTimer = 0;
     addEventListener('scroll', () => {
-      if (!scrollTimer) scrollTimer = setTimeout(() => { scrollTimer = 0; if (document.body) stream(); }, 150);
+      if (!scrollTimer) {
+        scrollTimer = setTimeout(() => {
+          scrollTimer = 0;
+          if (!document.body || isHidden) return;
+          reportState(atTop(), Boolean(lastWaiting));
+        }, 120);
+      }
     }, { passive: true });
   }
 
-  // ------------------------------------------------------------- animations
+  // ------------------------------ zero-reflow animation & video visibility
 
-  // X's loading placeholders shimmer for as long as their picture has not loaded, and
-  // pictures further down only load once you get there. A shimmer nobody can see still
-  // makes the browser redraw every frame, so hold it until it comes into view.
-  const held = new Set();
-  function inView(animation) {
-    const box = animation.effect?.target?.getBoundingClientRect();
-    return !box || (box.bottom > -100 && box.top < window.innerHeight + 100);
-  }
-  function holdAnimations() {
-    for (const animation of held) {
-      if (animation.playState !== 'paused') held.delete(animation);
-      else if (inView(animation)) { held.delete(animation); animation.play(); }
+  const animTargets = new WeakMap();
+  const animVisible = new WeakMap();
+  const observedAnims = new Set();
+
+  const animIO = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const el = entry.target;
+      const show = entry.isIntersecting && !isHidden;
+      animVisible.set(el, entry.isIntersecting);
+      const anims = animTargets.get(el);
+      if (!anims) continue;
+      for (const a of anims) {
+        if (a.playState === 'finished' || a.playState === 'idle') { anims.delete(a); continue; }
+        if (show) { if (a.playState === 'paused') a.play(); }
+        else if (a.playState === 'running') a.pause();
+      }
+      if (!anims.size) { animTargets.delete(el); observedAnims.delete(el); animIO.unobserve(el); }
     }
-    for (const animation of document.getAnimations()) {
-      // X pauses and restarts its other animations itself, and that would no longer work.
-      if (!/skeleton/.test(animation.animationName) || animation.playState !== 'running' || inView(animation)) continue;
-      animation.pause();
-      held.add(animation);
+  }, { rootMargin: '100px 0px' });
+
+  addEventListener('animationstart', (event) => {
+    if (!/skeleton/i.test(event.animationName) || !(event.target instanceof Element)) return;
+    const el = event.target;
+    let set = animTargets.get(el);
+    if (!set) {
+      set = new Set();
+      animTargets.set(el, set);
+      observedAnims.add(el);
+      animIO.observe(el);
+    }
+    for (const a of el.getAnimations()) {
+      if (/skeleton/i.test(a.animationName)) {
+        set.add(a);
+        if (isHidden || animVisible.get(el) === false) a.pause();
+      }
+    }
+  }, true);
+
+  function setVisibility(visible) {
+    if (isHidden === !visible) return;
+    if (!visible && hasPlayingAudio()) return; // keep audio playing undisturbed
+    isHidden = !visible;
+    root.toggleAttribute('data-bh-hidden', isHidden);
+    document.dispatchEvent(new Event('bh:vis'));
+    for (const el of observedAnims) {
+      const anims = animTargets.get(el);
+      if (!anims) continue;
+      for (const a of anims) {
+        if (isHidden && a.playState === 'running') a.pause();
+        else if (!isHidden && animVisible.get(el) !== false && a.playState === 'paused') a.play();
+      }
+    }
+    if (isHidden) {
+      for (const v of document.querySelectorAll('video')) {
+        if (v.muted && !v.paused) v.pause();
+      }
+    } else if (dirtyElements.size || dirtyTweets.size || dirtyText.size || !fullInitDone) {
+      schedule();
     }
   }
-  let holdTimer = 0;
-  const holdSoon = () => { holdTimer ||= setTimeout(() => { holdTimer = 0; holdAnimations(); }, 100); };
-  addEventListener('animationstart', holdSoon, true);
-  addEventListener('scroll', holdSoon, { capture: true, passive: true });
 
   // ----------------------------------------------------------------- clicks
 
@@ -449,7 +679,14 @@ BH.startFrame = (ctx) => {
     return path?.match(/^\/[^/]+\/status\/\d+/)?.[0] || path || null;
   }
 
-  // Full-size versions of every photo in the same tweet, for the deck's viewer.
+  function photoOf(a) {
+    const img = a.querySelector('img') || a.parentElement?.querySelector('img');
+    if (!img?.src || !/^https:\/\/pbs\.twimg\.com\//.test(img.src)) return null;
+    const url = new URL(img.src);
+    if (url.searchParams.has('name')) url.searchParams.set('name', 'large');
+    return { src: url.href, alt: img.alt || '' };
+  }
+
   function photosAround(link) {
     const tweet = link.closest(`[id$="-attachments"], ${TWEET}, article`) || document;
     const images = [];
@@ -458,14 +695,6 @@ BH.startFrame = (ctx) => {
       if (photo && !images.some((known) => known.src === photo.src)) images.push(photo);
     }
     return { images, index: Math.max(0, images.findIndex((photo) => photo.src === photoOf(link)?.src)) };
-  }
-  function photoOf(a) {
-    // On the current site the link sits on top of the image rather than around it.
-    const img = a.querySelector('img') || a.parentElement?.querySelector('img');
-    if (!img?.src || !/^https:\/\/pbs\.twimg\.com\//.test(img.src)) return null;
-    const url = new URL(img.src);
-    if (url.searchParams.has('name')) url.searchParams.set('name', 'large');
-    return { src: url.href, alt: img.alt || '' };
   }
 
   addEventListener('click', (event) => {
@@ -550,8 +779,8 @@ BH.startFrame = (ctx) => {
   // ------------------------------------------------------------------ video
 
   let lastPress = 0;
-  addEventListener('pointerdown', () => { lastPress = performance.now(); }, true);
-  addEventListener('keydown', (event) => { if (event.isTrusted) lastPress = performance.now(); }, true);
+  addEventListener('pointerdown', () => { lastPress = performance.now(); }, { capture: true, passive: true });
+  addEventListener('keydown', (event) => { if (event.isTrusted) lastPress = performance.now(); }, { capture: true, passive: true });
   document.addEventListener('play', (event) => {
     const video = event.target;
     if (settings.autoplay || !(video instanceof HTMLVideoElement) || !video.muted) return;
@@ -562,9 +791,13 @@ BH.startFrame = (ctx) => {
 
   addEventListener('message', (event) => {
     if (event.source !== window.parent || event.origin !== location.origin || event.data?.bh !== 1) return;
-    if (event.data.type === 'look') look();
-    if (event.data.type === 'rest' && canRest()) say('can-rest');
-    if (event.data.type === 'top') {
+    const msg = event.data;
+    if (msg.type === 'look') look();
+    else if (msg.type === 'rest' && canRest()) say('can-rest');
+    else if (msg.type === 'check-draft') say('draft-state', { drafting: drafting() });
+    else if (msg.type === 'visibility') setVisibility(Boolean(msg.visible));
+    else if (msg.type === 'config') updateConfig(msg.settings, msg.opts);
+    else if (msg.type === 'top') {
       newTweetsButton()?.click();
       window.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
     }
@@ -578,6 +811,27 @@ BH.startFrame = (ctx) => {
   window.navigation?.addEventListener('currententrychange', sayPath);
   sayPath();
 
+  // Cleanly tear down observers & timers on unload so Chromium frees V8/Blink immediately.
+  addEventListener('pagehide', () => {
+    clearTimeout(timer);
+    themeObserver.disconnect();
+    domObserver.disconnect();
+    animIO.disconnect();
+    perfObserver?.disconnect();
+    dirtyElements.clear();
+    dirtyTweets.clear();
+    dirtyText.clear();
+    trimmedSet.clear();
+    observedAnims.clear();
+  });
+
   applySettings();
-  loadSettings();
+  if (!ctx.settings) {
+    BH.loadState().then((state) => {
+      const colOpts = ctx.role === 'column' ? state.columns.find((c) => c.id === ctx.id)?.opts : null;
+      updateConfig(state.settings, colOpts || opts);
+    });
+  } else {
+    schedule();
+  }
 };

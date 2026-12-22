@@ -1,5 +1,6 @@
-// The deck: replaces x.com/home with a sidebar and a row of columns, each of
-// which is a real X page in a same-origin frame using your normal login.
+// The deck: replaces x.com/home with a sidebar and a row of lightweight native
+// TweetDeck columns powered by BH.api + BH.render, falling back seamlessly to
+// optimized X iframes for encrypted Messages, Compose, and interactive X views.
 BH.startDeck = async () => {
   // Replace X's page before any of it loads. This has to be document.open() and not
   // window.stop(): after a stop the browser keeps waiting for X's stylesheet and
@@ -10,22 +11,24 @@ BH.startDeck = async () => {
   const root = document.documentElement;
   root.dataset.bh = 'deck';
 
-  // X counts requests per 15 minutes, separately for each kind of column. In
-  // December 2026 it allowed 50 for search, 187 for Home, 250 for profiles, 500 for
-  // lists and 1500 for notifications. SPACING is the seconds between two requests of
-  // one kind, shared by all columns of that kind, and uses about half of those.
   const LOOK_EVERY = 30;
   const SPACING = { search: 36, home: 10, user: 8, list: 4, notifications: 2, mentions: 2 };
   const OTHER_SPACING = 120;
-  const LIMITED_FOR = 5 * 60 * 1000;  // how long to leave a kind alone after X says "too many"
-  const RELOAD_AFTER = 5 * 60 * 1000; // for pages that cannot look for new tweets
+  const LIMITED_FOR = 5 * 60 * 1000;
+  const RELOAD_AFTER = 5 * 60 * 1000;
   const REVEAL_ANYWAY_AFTER = 9000;
-  const REST_AFTER = 60 * 1000;       // how long a column is far off screen before it is unloaded
+  const REST_AFTER = 20 * 1000;
+  const COMPOSE_IDLE_DROP = 4000;
+  const MAX_COLUMN_ITEMS = 120;
+  const INITIAL_RENDER = 20;
+  const RENDER_STEP = 20;
+  const MAX_DOM_AT_TOP = 36;
 
   let { settings, columns } = await BH.loadState();
   let myHandle = '';
-  const views = new Map();  // column id -> view
-  const frames = new Map(); // iframe element -> { onMessage }
+  const views = new Map();       // column id -> view
+  const frames = new Map();      // iframe element -> { onMessage, timer }
+  const frameByWin = new Map();  // contentWindow -> { frame, onMessage }
 
   // ---------------------------------------------------------------- helpers
 
@@ -45,11 +48,12 @@ BH.startDeck = async () => {
   const iconButton = (icon, label, onclick, extra = {}) =>
     el('button', { type: 'button', title: label, 'aria-label': label, onclick, ...extra }, BH.icon(icon));
 
+  let lastSavedJson = '';
   const save = async () => {
     try {
+      lastSavedJson = JSON.stringify({ settings, columns });
       await chrome.storage.local.set({ settings, columns });
     } catch (error) {
-      // Happens when the extension was updated or reloaded under an open deck.
       console.error('Birdhouse could not save:', error);
       showNotice('Birdhouse was updated. Reload this page to keep your changes.', 'Reload', () => location.reload());
     }
@@ -69,29 +73,62 @@ BH.startDeck = async () => {
 
   function makeFrame(ctx, path, title, onMessage) {
     const frame = el('iframe', { title, allow: 'autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture; web-share' });
-    frame.name = `bh:${JSON.stringify(ctx)}`;
+    frame.name = `bh:${JSON.stringify({ ...ctx, settings })}`;
     frame.src = path;
-    frames.set(frame, { onMessage });
+    frames.set(frame, { onMessage, timer: 0 });
     return frame;
+  }
+  function trackFrameWindow(frame) {
+    const entry = frames.get(frame);
+    if (entry && frame.contentWindow) frameByWin.set(frame.contentWindow, { frame, onMessage: entry.onMessage });
   }
   function dropFrame(frame) {
     if (!frame) return;
+    const entry = frames.get(frame);
+    if (entry?.timer) clearTimeout(entry.timer);
     frames.delete(frame);
+    try { if (frame.contentWindow) frameByWin.delete(frame.contentWindow); } catch { /* detached */ }
+    // Navigating to about:blank before removal lets Chromium reclaim V8/Blink immediately.
+    try { frame.src = 'about:blank'; } catch { /* ignore */ }
     frame.remove();
   }
-  const tell = (frame, type) => frame?.contentWindow?.postMessage({ bh: 1, type }, location.origin);
+  const tell = (frame, type, data = {}) => {
+    if (!frame?.contentWindow) return;
+    frame.contentWindow.postMessage({ bh: 1, type, ...data }, location.origin);
+  };
+  const setFrameVisible = (frame, visible) => {
+    if (!frame) return;
+    frame.classList.toggle('is-occluded', !visible);
+    tell(frame, 'visibility', { visible });
+  };
 
   addEventListener('message', (event) => {
     if (event.origin !== location.origin || event.data?.bh !== 1) return;
-    for (const [frame, { onMessage }] of frames) {
-      if (frame.contentWindow !== event.source) continue;
-      if (event.data.type === 'key') pressKey(event.data.key, frame);
-      else onMessage(event.data, frame);
-      return;
+    let entry = frameByWin.get(event.source);
+    if (!entry) {
+      for (const [frame, info] of frames) {
+        if (frame.contentWindow !== event.source) continue;
+        entry = { frame, onMessage: info.onMessage };
+        frameByWin.set(event.source, entry);
+        break;
+      }
     }
+    if (!entry) return;
+    if (event.data.type === 'key') pressKey(event.data.key, entry.frame);
+    else entry.onMessage(event.data, entry.frame);
   });
 
-  // Loading a column costs a full X page, so start them one after another.
+  // Push config diffs directly to live iframes (zero per-iframe storage IPC storms).
+  function syncFramesConfig(onlyView = null) {
+    const targets = onlyView ? [onlyView] : [...views.values()];
+    for (const view of targets) {
+      if (view.frame) tell(view.frame, 'config', { settings, opts: view.column.opts });
+      for (const p of view.panels) if (p.frame) tell(p.frame, 'config', { settings });
+    }
+    if (!onlyView && compose.frame) tell(compose.frame, 'config', { settings });
+  }
+
+  // Serialized iframe loader (only used for Messages or fallback iframes).
   const queue = [];
   let busy = false;
   async function enqueue(task) {
@@ -100,19 +137,46 @@ BH.startDeck = async () => {
     busy = true;
     while (queue.length) {
       queue.shift()();
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 150));
     }
     busy = false;
   }
 
   // ---------------------------------------------------------------- columns
 
+  const isNativeColumn = (column) => BH.NATIVE_TYPES.has(column.type) && !views.get(column.id)?.forceIframe;
+
   function createColumn(column) {
     const type = BH.TYPES[column.type];
     const view = {
-      column, frame: null, loading: null, atTop: true, waiting: false, touched: Date.now(), lookAt: 0, panels: [], strayed: false,
-      farSince: 0,    // when it went more than a screen away, or 0 while it is near
-      resting: false, // unloaded because it was far off screen
+      column,
+      mode: BH.NATIVE_TYPES.has(column.type) ? 'native' : 'iframe',
+      forceIframe: false,
+      frame: null,
+      loading: null,
+      feed: null,
+      newBar: null,
+      items: [],
+      seenIds: new Set(),
+      pendingItems: [],
+      renderLimit: INITIAL_RENDER,
+      renderedIndex: 0,
+      bottomCursor: '',
+      loadingMore: false,
+      fetching: false,
+      loadedOnce: false,
+      lastTouch: 0,
+      selectedIdx: -1,
+      atTop: true,
+      waiting: false,
+      touched: Date.now(),
+      lookAt: 0,
+      panels: [],
+      strayed: false,
+      onScreen: false,
+      farSince: 0,
+      resting: false,
+      navButton: null,
     };
 
     view.titleText = el('span', { class: 'bh-title-text' });
@@ -128,9 +192,12 @@ BH.startDeck = async () => {
         BH.icon(type.icon), view.titleText, view.titleSub),
       view.optionsButton);
     view.options = el('div', { class: 'bh-options', hidden: true });
-    view.body = el('div', { class: 'bh-column-body' }, el('div', { class: 'bh-spinner', role: 'status', 'aria-label': 'Loading' }));
-    view.root = el('section', { class: 'bh-column', id: `bh-col-${column.id}`, tabIndex: -1, dataset: { id: column.id } },
-      view.head, view.options, view.body);
+    view.spinner = el('div', { class: 'bh-spinner', role: 'status', 'aria-label': 'Loading' });
+    view.body = el('div', { class: 'bh-column-body' }, view.spinner);
+    view.root = el('section', {
+      class: 'bh-column', id: `bh-col-${column.id}`, tabIndex: -1,
+      dataset: { id: column.id, bhMedia: column.opts.media || 'medium' },
+    }, view.head, view.options, view.body);
     views.set(column.id, view);
     paintTitle(view);
     onScreen.observe(view.root);
@@ -145,56 +212,308 @@ BH.startDeck = async () => {
     view.root.setAttribute('aria-label', [title, sub].filter(Boolean).join(' '));
   }
 
-  // Only load a column once it is on screen.
+  function makeRenderCallbacks(view) {
+    return {
+      openPath: (path) => openPanel(view, path),
+      openInteractive: (path) => openPanel(view, path, { interactive: true }),
+      openPhotos: (data) => openPhotos(data, view),
+      openCompose: (replyTo) => openCompose(replyTo),
+      openComposeQuote: (tweetUrl) => openCompose('', tweetUrl),
+      notify: (text) => showNotice(text),
+    };
+  }
+
+  // ------------------------------------------------ native column rendering
+
+  function ensureFeed(view) {
+    if (view.feed) return view.feed;
+    view.newBar = el('button', {
+      type: 'button', class: 'bh-new-bar', hidden: true,
+      onclick: () => flushPending(view, true),
+    });
+    view.feed = el('div', {
+      class: 'bh-feed',
+      onpointermove: () => { view.lastTouch = performance.now(); },
+      onwheel: () => { view.lastTouch = performance.now(); },
+      onscroll: () => onFeedScroll(view),
+    }, view.newBar);
+    view.body.append(view.feed);
+    return view.feed;
+  }
+
+  function onFeedScroll(view) {
+    if (!view.feed) return;
+    const top = view.feed.scrollTop < 30;
+    if (top !== view.atTop) {
+      setState(view, { atTop: top, waiting: view.pendingItems.length > 0 });
+      if (top && settings.stream && view.pendingItems.length > 0) flushPending(view, false);
+    }
+    // Progressive render from already-fetched items first, then fetch next page.
+    const remaining = view.feed.scrollHeight - view.feed.scrollTop - view.feed.clientHeight;
+    if (remaining < 450) {
+      if (view.renderedIndex < view.items.length) {
+        appendRenderedBatch(view, RENDER_STEP);
+      } else if (view.bottomCursor && !view.loadingMore && !view.fetching) {
+        loadMoreNative(view);
+      }
+    }
+  }
+
+  function appendRenderedBatch(view, limit) {
+    if (!view.feed || view.renderedIndex >= view.items.length) return 0;
+    const cb = makeRenderCallbacks(view);
+    const exclude = BH.render.parseExclude(view.column.opts);
+    const applyTimeline = BH.TWEET_TYPES.has(view.column.type);
+    const frag = document.createDocumentFragment();
+    let added = 0;
+    while (view.renderedIndex < view.items.length && added < limit) {
+      const item = view.items[view.renderedIndex++];
+      if (!BH.render.matchesFilter(item, view.column.opts, settings, exclude, applyTimeline)) continue;
+      const node = BH.render.renderItem(item, cb, settings);
+      if (node) { frag.append(node); added++; }
+    }
+    if (added) {
+      view.renderLimit += added;
+      view.feed.append(frag);
+    }
+    return added;
+  }
+
+  function renderNativeItems(view, { preserveScroll = false } = {}) {
+    const feed = ensureFeed(view);
+    const prevScroll = preserveScroll ? feed.scrollTop : 0;
+    const targetCount = preserveScroll ? Math.max(INITIAL_RENDER, view.renderLimit) : INITIAL_RENDER;
+    view.renderLimit = targetCount;
+    view.renderedIndex = 0;
+
+    const cb = makeRenderCallbacks(view);
+    const exclude = BH.render.parseExclude(view.column.opts);
+    const applyTimeline = BH.TWEET_TYPES.has(view.column.type);
+
+    const frag = document.createDocumentFragment();
+    frag.append(view.newBar);
+
+    let count = 0;
+    while (view.renderedIndex < view.items.length && count < targetCount) {
+      const item = view.items[view.renderedIndex++];
+      if (!BH.render.matchesFilter(item, view.column.opts, settings, exclude, applyTimeline)) continue;
+      const node = BH.render.renderItem(item, cb, settings);
+      if (node) { frag.append(node); count++; }
+    }
+    if (!count && view.loadedOnce) {
+      frag.append(el('div', { class: 'bh-feed-status' },
+        el('p', {}, view.items.length ? 'All Tweets are hidden by this column’s filters.' : 'Nothing to show here yet.'),
+        el('button', { type: 'button', class: 'bh-link', onclick: () => load(view) }, BH.icon('refresh'), 'Refresh')));
+    }
+    feed.replaceChildren(frag);
+    if (preserveScroll) feed.scrollTop = prevScroll;
+    if (view.selectedIdx >= 0) selectItem(view, view.selectedIdx, false);
+  }
+
+  function updateNewBar(view) {
+    if (!view.newBar) return;
+    const n = view.pendingItems.length;
+    if (n > 0) {
+      const w = BH.render.word(n === 1 ? 'tweet' : 'tweets', settings.twitterWords);
+      view.newBar.textContent = `Show ${n} new ${w}`;
+      view.newBar.hidden = false;
+    } else {
+      view.newBar.hidden = true;
+    }
+  }
+
+  function flushPending(view, scrollToTop = false) {
+    if (!view.pendingItems.length) return;
+    const added = view.pendingItems.splice(0);
+    view.items.unshift(...added);
+    if (view.atTop && view.items.length > MAX_COLUMN_ITEMS) {
+      for (const dropped of view.items.splice(MAX_COLUMN_ITEMS)) view.seenIds.delete(dropped.id);
+    }
+    updateNewBar(view);
+    setState(view, { atTop: scrollToTop ? true : view.atTop, waiting: false });
+    renderNativeItems(view, { preserveScroll: !scrollToTop });
+    if (scrollToTop && view.feed) {
+      view.feed.scrollTo({ top: 0, behavior: calm() ? 'instant' : 'smooth' });
+    }
+  }
+
+  async function loadNative(view, { isRefresh = false } = {}) {
+    if (view.fetching) return;
+    if (!BH.signedIn() && !['user', 'trending'].includes(view.column.type)) {
+      const feed = ensureFeed(view);
+      feed.replaceChildren(view.newBar, el('div', { class: 'bh-feed-status' }, el('p', {}, 'Sign in to X to load this column.')));
+      view.root.classList.add('is-loaded');
+      return;
+    }
+    view.fetching = true;
+    view.mode = 'native';
+    if (!view.loadedOnce) view.spinner.classList.add('is-active');
+    try {
+      const { items, bottomCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts);
+      if (!views.has(view.column.id)) return;
+      view.items = [];
+      view.seenIds.clear();
+      view.pendingItems = [];
+      for (const it of items) {
+        if (it.id && view.seenIds.has(it.id)) continue;
+        if (it.id) view.seenIds.add(it.id);
+        view.items.push(it);
+      }
+      view.bottomCursor = bottomCursor;
+      view.loadedOnce = true;
+      view.touched = Date.now();
+      view.lookAt = Date.now() + lookEvery(view.column.type);
+      view.root.classList.add('is-loaded');
+      view.spinner.classList.remove('is-active');
+      updateNewBar(view);
+      setState(view, { atTop: true, waiting: false });
+      renderNativeItems(view);
+      if (isRefresh && view.feed) view.feed.scrollTop = 0;
+
+      // Auto-resolve list title if added via raw list URL without a name.
+      if (view.column.type === 'list' && !view.column.opts.name) {
+        BH.api.fetchListInfo(view.column.opts.listId).then((info) => {
+          if (!info?.name || !views.has(view.column.id)) return;
+          view.column.opts.name = info.name;
+          paintTitle(view);
+          renderNav();
+          save();
+        }).catch(() => {});
+      }
+    } catch (err) {
+      if (err?.rateLimited) {
+        limitedUntil.set(view.column.type, Date.now() + LIMITED_FOR);
+        if (!view.loadedOnce) {
+          const feed = ensureFeed(view);
+          feed.replaceChildren(view.newBar, el('div', { class: 'bh-feed-status' },
+            el('p', {}, 'X temporarily rate-limited this column. Will retry shortly.'),
+            el('button', { type: 'button', class: 'bh-link', onclick: () => load(view) }, BH.icon('refresh'), 'Retry')));
+          view.root.classList.add('is-loaded');
+        }
+      } else {
+        // Automatic graceful fallback to optimized X iframe if GraphQL ever fails.
+        console.warn(`Birdhouse native load fell back to iframe for ${view.column.type}:`, err);
+        view.forceIframe = true;
+        view.mode = 'iframe';
+        view.feed?.remove();
+        view.feed = null;
+        loadIframe(view);
+      }
+    } finally {
+      view.fetching = false;
+      view.spinner.classList.remove('is-active');
+    }
+  }
+
+  async function loadMoreNative(view) {
+    if (!view.bottomCursor || view.loadingMore || view.fetching) return;
+    view.loadingMore = true;
+    const footer = el('div', { class: 'bh-feed-more' }, 'Loading…');
+    view.feed?.append(footer);
+    try {
+      const { items, bottomCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts, view.bottomCursor);
+      footer.remove();
+      if (!views.has(view.column.id)) return;
+      view.bottomCursor = bottomCursor && bottomCursor !== view.bottomCursor ? bottomCursor : '';
+      const cb = makeRenderCallbacks(view);
+      const exclude = BH.render.parseExclude(view.column.opts);
+      const applyTimeline = BH.TWEET_TYPES.has(view.column.type);
+      const frag = document.createDocumentFragment();
+      let added = 0;
+      for (const it of items) {
+        if (it.id && view.seenIds.has(it.id)) continue;
+        if (it.id) view.seenIds.add(it.id);
+        view.items.push(it);
+        if (BH.render.matchesFilter(it, view.column.opts, settings, exclude, applyTimeline)) {
+          const node = BH.render.renderItem(it, cb, settings);
+          if (node) { frag.append(node); added++; }
+        }
+      }
+      if (added) {
+        view.renderedIndex = view.items.length;
+        view.feed?.append(frag);
+      }
+    } catch (err) {
+      footer.remove();
+      if (err?.rateLimited) limitedUntil.set(view.column.type, Date.now() + LIMITED_FOR);
+    } finally {
+      view.loadingMore = false;
+    }
+  }
+
+  async function lookNative(view) {
+    if (view.fetching || !view.loadedOnce || view.panels.length) return;
+    if (performance.now() - view.lastTouch < 3000 || String(getSelection()) !== '') {
+      view.lookAt = Date.now() + 2500;
+      return;
+    }
+    view.fetching = true;
+    try {
+      const { items } = await BH.api.fetchColumn(view.column.type, view.column.opts);
+      if (!views.has(view.column.id)) return;
+      view.touched = Date.now();
+      const fresh = [];
+      for (const it of items) {
+        if (!it.id || view.seenIds.has(it.id) || it.pinned) continue;
+        view.seenIds.add(it.id);
+        fresh.push(it);
+      }
+      if (!fresh.length) return;
+      const exclude = BH.render.parseExclude(view.column.opts);
+      const applyTimeline = BH.TWEET_TYPES.has(view.column.type);
+      const visibleFresh = fresh.filter((it) => BH.render.matchesFilter(it, view.column.opts, settings, exclude, applyTimeline));
+
+      const hasAudioPlaying = view.feed && [...view.feed.querySelectorAll('video')].some((v) => !v.paused && !v.muted);
+      if (settings.stream && view.atTop && !hasAudioPlaying && performance.now() - view.lastTouch >= 3000) {
+        view.items.unshift(...fresh);
+        if (view.items.length > MAX_COLUMN_ITEMS) {
+          for (const dropped of view.items.splice(MAX_COLUMN_ITEMS)) view.seenIds.delete(dropped.id);
+        }
+        if (visibleFresh.length && view.feed) {
+          const cb = makeRenderCallbacks(view);
+          const frag = document.createDocumentFragment();
+          for (const it of visibleFresh) {
+            const node = BH.render.renderItem(it, cb, settings);
+            if (node) frag.append(node);
+          }
+          view.newBar.after(frag);
+          view.renderedIndex = Math.min(view.items.length, view.renderedIndex + fresh.length);
+          // Trim excess DOM nodes past MAX_DOM_AT_TOP while scrolled to top to keep RAM flat.
+          const children = view.feed.children;
+          while (children.length > MAX_DOM_AT_TOP + 1) {
+            children[children.length - 1].remove();
+            if (view.renderedIndex > MAX_DOM_AT_TOP) view.renderedIndex--;
+          }
+        }
+      } else if (visibleFresh.length) {
+        view.pendingItems.unshift(...fresh);
+        updateNewBar(view);
+        setState(view, { atTop: view.atTop, waiting: true });
+      }
+    } catch (err) {
+      if (err?.rateLimited) limitedUntil.set(view.column.type, Date.now() + LIMITED_FOR);
+    } finally {
+      view.fetching = false;
+    }
+  }
+
+  // ------------------------------------------------ iframe fallback columns
+
   const loadSoon = (view) => {
+    if (isNativeColumn(view.column)) {
+      if (!view.loadedOnce && !view.fetching) loadNative(view);
+      return;
+    }
     if (view.frame || view.loading) return;
-    enqueue(() => { if (views.has(view.column.id) && !view.frame && !view.loading) load(view); });
+    enqueue(() => { if (views.has(view.column.id) && !view.frame && !view.loading) loadIframe(view); });
   };
-  const onScreen = new IntersectionObserver((entries) => {
-    for (const entry of entries) {
-      const view = views.get(entry.target.dataset.id);
-      if (!view) continue;
-      view.root.classList.toggle('is-on-screen', entry.isIntersecting);
-      if (entry.isIntersecting) loadSoon(view);
-    }
-  });
 
-  // A loaded column takes about 90 MB, so unload the ones more than a screen away, and
-  // load them again when they come closer. The margin has to be scrollMargin: rootMargin
-  // does not reach past the edge of the row the columns scroll in.
-  const nearby = new IntersectionObserver((entries) => {
-    for (const entry of entries) {
-      const view = views.get(entry.target.dataset.id);
-      if (!view) continue;
-      view.farSince = entry.isIntersecting ? 0 : Date.now();
-      if (entry.isIntersecting && view.resting) loadSoon(view);
-    }
-  }, { scrollMargin: '0px 100%' });
-
-  // Only a column at the top with nothing going on, which would show its newest tweets
-  // anyway. The frame has the last word.
-  const canRest = (view) => view.farSince > 0 && view.frame && !view.loading && view.atTop && !view.panels.length
-    && view.options.hidden && view.backButton.hidden && view.column.type !== 'messages'
-    && document.activeElement !== view.frame && Date.now() >= (limitedUntil.get(view.column.type) || 0);
-  function restFarColumns(now) {
-    for (const view of views.values()) {
-      if (!canRest(view) || now - view.farSince < REST_AFTER) continue;
-      view.farSince = now; // if the frame says no, ask again later
-      tell(view.frame, 'rest');
-    }
-  }
-  function rest(view) {
-    if (!canRest(view) || !settings.stream) return;
-    dropFrame(view.frame);
-    view.frame = null;
-    view.resting = true;
-    view.root.classList.remove('is-loaded');
-    setState(view, { atTop: true, waiting: false });
-  }
-
-  // Loads a fresh copy behind the current one and swaps when it has tweets to
-  // show, so refreshing never flashes an empty column.
   function load(view) {
+    if (isNativeColumn(view.column)) loadNative(view, { isRefresh: true });
+    else loadIframe(view);
+  }
+
+  function loadIframe(view) {
     dropFrame(view.loading);
     const { column } = view;
     const path = BH.TYPES[column.type].path(column.opts);
@@ -219,7 +538,9 @@ BH.startDeck = async () => {
     view.loading = next;
     view.resting = false;
     view.touched = Date.now();
+    view.spinner.classList.add('is-active');
     view.body.append(next);
+    trackFrameWindow(next);
     const reveal = () => {
       if (view.loading !== next) return;
       dropFrame(view.frame);
@@ -228,13 +549,57 @@ BH.startDeck = async () => {
       view.lookAt = Date.now() + lookEvery(column.type);
       next.classList.remove('is-loading');
       view.root.classList.add('is-loaded');
+      view.spinner.classList.remove('is-active');
       setStrayed(view, '', base);
       setState(view, firstState);
-      // You went to this column before it was loaded: give its page the keyboard.
+      setFrameVisible(next, view.onScreen && !view.panels.length && !document.hidden);
       if (document.activeElement === view.root) next.focus({ preventScroll: true });
     };
-    // Sign-in prompts, empty searches and errors never count as "ready".
-    setTimeout(reveal, REVEAL_ANYWAY_AFTER);
+    const info = frames.get(next);
+    if (info) info.timer = setTimeout(reveal, REVEAL_ANYWAY_AFTER);
+  }
+
+  // Only load a column once it enters view; put offscreen iframe columns to sleep & rest them.
+  const onScreen = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const view = views.get(entry.target.dataset.id);
+      if (!view) continue;
+      view.onScreen = entry.isIntersecting;
+      view.root.classList.toggle('is-on-screen', entry.isIntersecting);
+      if (entry.isIntersecting) loadSoon(view);
+      if (view.frame) setFrameVisible(view.frame, entry.isIntersecting && !view.panels.length && !document.hidden);
+      const topPanel = view.panels.at(-1);
+      if (topPanel?.frame) setFrameVisible(topPanel.frame, entry.isIntersecting && !document.hidden);
+    }
+  });
+
+  const nearby = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const view = views.get(entry.target.dataset.id);
+      if (!view) continue;
+      view.farSince = entry.isIntersecting ? 0 : Date.now();
+      if (entry.isIntersecting && view.resting) loadSoon(view);
+    }
+  }, { scrollMargin: '0px 160px' });
+
+  const canRest = (view) => view.farSince > 0 && view.frame && !view.loading && view.atTop && !view.panels.length
+    && view.options.hidden && view.backButton.hidden && view.column.type !== 'messages'
+    && document.activeElement !== view.frame && Date.now() >= (limitedUntil.get(view.column.type) || 0);
+
+  function restFarColumns(now) {
+    for (const view of views.values()) {
+      if (!canRest(view) || now - view.farSince < REST_AFTER) continue;
+      view.farSince = now;
+      tell(view.frame, 'rest');
+    }
+  }
+  function rest(view) {
+    if (!canRest(view) || !settings.stream) return;
+    dropFrame(view.frame);
+    view.frame = null;
+    view.resting = true;
+    view.root.classList.remove('is-loaded');
+    setState(view, { atTop: true, waiting: false });
   }
 
   function setState(view, { atTop, waiting }) {
@@ -242,10 +607,9 @@ BH.startDeck = async () => {
     view.waiting = waiting;
     const unread = waiting && !(atTop && settings.stream);
     view.root.classList.toggle('has-new', unread);
-    navButton(view.column.id)?.classList.toggle('has-new', unread);
+    view.navButton?.classList.toggle('has-new', unread);
   }
 
-  // If X itself navigates the column somewhere else, offer the way back.
   function setStrayed(view, path, base) {
     const here = path ? new URL(path, location.origin).pathname.toLowerCase() : base;
     const known = here === base || /^\/(?:compose|home|i\/(?:history|chat|bookmarks|lists))/.test(here) || here.startsWith(`${base}/`)
@@ -254,13 +618,20 @@ BH.startDeck = async () => {
   }
 
   function setHandle(handle) {
-    if (handle === myHandle) return;
+    if (!handle || handle === myHandle) return;
     myHandle = handle;
     for (const view of views.values()) paintTitle(view);
     renderNav();
   }
 
   function toTop(view) {
+    if (view.mode === 'native') {
+      if (!view.loadedOnce) { load(view); return; }
+      if (view.pendingItems.length) { flushPending(view, true); return; }
+      if (view.atTop) load(view);
+      else view.feed?.scrollTo({ top: 0, behavior: calm() ? 'instant' : 'smooth' });
+      return;
+    }
     if (!view.frame) { load(view); return; }
     if (view.atTop && !view.waiting) load(view);
     else tell(view.frame, 'top');
@@ -268,34 +639,61 @@ BH.startDeck = async () => {
 
   // ------------------------------------------------- looking for new tweets
 
-  const limitedUntil = new Map(); // column type -> time
+  const limitedUntil = new Map();
 
   const lookEvery = (type) => {
-    const sameKind = [...views.values()].filter((view) => view.column.type === type).length;
-    return Math.max(LOOK_EVERY, (SPACING[type] ?? OTHER_SPACING) * sameKind) * 1000;
+    let sameKind = 0;
+    for (const v of views.values()) if (v.column.type === type) sameKind++;
+    return Math.max(LOOK_EVERY, (SPACING[type] ?? OTHER_SPACING) * Math.max(1, sameKind)) * 1000;
   };
 
-  // One column at a time, the one that has waited longest first. A column that is
-  // scrolled down waits until it is back at the top, so nothing moves while you read.
-  setInterval(() => {
+  let tickTimer = 0;
+  function tick() {
     if (document.hidden || !settings.stream) return;
     const now = Date.now();
     restFarColumns(now);
-    const [view] = [...views.values()]
-      .filter((v) => v.frame && !v.loading && v.atTop && v.column.type !== 'messages'
-        && now >= v.lookAt && now >= (limitedUntil.get(v.column.type) || 0))
-      .sort((a, b) => a.lookAt - b.lookAt);
-    if (!view) return;
-    view.lookAt = now + lookEvery(view.column.type);
-    tell(view.frame, 'look');
-  }, 1000);
+    let best = null;
+    for (const v of views.values()) {
+      if (v.column.type === 'messages' || v.panels.length) continue;
+      if (now < v.lookAt || now < (limitedUntil.get(v.column.type) || 0)) continue;
+      if (v.mode === 'native') {
+        if (!v.loadedOnce || v.fetching || !v.onScreen) continue;
+      } else {
+        if (!v.frame || v.loading || !v.atTop) continue;
+      }
+      if (!best || v.lookAt < best.lookAt) best = v;
+    }
+    if (!best) return;
+    best.lookAt = now + lookEvery(best.column.type);
+    if (best.mode === 'native') lookNative(best);
+    else tell(best.frame, 'look');
+  }
+
+  function startScheduler() {
+    if (!tickTimer && !document.hidden) tickTimer = setInterval(tick, 1000);
+  }
+  function stopScheduler() {
+    if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
+  }
+  startScheduler();
+
+  document.addEventListener('visibilitychange', () => {
+    const hidden = document.hidden;
+    if (hidden) stopScheduler();
+    else startScheduler();
+    for (const view of views.values()) {
+      if (view.frame) setFrameVisible(view.frame, !hidden && view.onScreen && !view.panels.length);
+      const topPanel = view.panels.at(-1);
+      if (topPanel?.frame) setFrameVisible(topPanel.frame, !hidden && view.onScreen);
+    }
+    if (compose.frame) setFrameVisible(compose.frame, !hidden && app.classList.contains('is-composing'));
+  });
 
   function looked(view, result) {
     if (result === 'asked') view.touched = Date.now();
     else if (result === 'later') view.lookAt = Date.now() + 2000;
-    // X has no shortcut on a timeline with nothing in it yet: only a fresh copy helps.
     else if (Date.now() - view.touched > RELOAD_AFTER && !view.panels.length) {
-      enqueue(() => { if (view.frame && !view.loading && views.has(view.column.id)) load(view); });
+      enqueue(() => { if (view.frame && !view.loading && views.has(view.column.id)) loadIframe(view); });
     }
   }
 
@@ -314,9 +712,9 @@ BH.startDeck = async () => {
     columns.forEach((column, index) => {
       const view = views.get(column.id) || createColumn(column);
       view.column = column;
+      view.root.dataset.bhMedia = column.opts.media || 'medium';
       const at = columnsRow.children[index];
       if (at === view.root) return;
-      // moveBefore keeps the frame alive; plain insertion would reload the column.
       if (view.root.isConnected && columnsRow.moveBefore) columnsRow.moveBefore(view.root, at || null);
       else columnsRow.insertBefore(view.root, at || null);
     });
@@ -353,7 +751,8 @@ BH.startDeck = async () => {
     view.root.scrollIntoView({ behavior: calm() ? 'instant' : 'smooth', inline: 'nearest', block: 'nearest' });
   }
   function focusColumn(view) {
-    (view.panels.at(-1)?.frame || view.frame || view.root).focus({ preventScroll: true });
+    const topPanel = view.panels.at(-1);
+    (topPanel?.frame || topPanel?.root || view.frame || view.root).focus({ preventScroll: true });
   }
   function showColumn(id) {
     const view = views.get(id);
@@ -381,13 +780,19 @@ BH.startDeck = async () => {
       else opts[key] = value;
       save();
       paintTitle(view);
+      view.root.dataset.bhMedia = opts.media || 'medium';
       if (reload) load(view);
+      else if (view.mode === 'native' && ['noRetweets', 'mediaOnly', 'exclude'].includes(key)) {
+        renderNativeItems(view, { preserveScroll: true });
+      } else if (view.frame) {
+        syncFramesConfig(view);
+      }
     };
     const tweets = BH.TWEET_TYPES.has(column.type);
     const fields = [];
     if (column.type === 'home') {
-      fields.push(choice('Timeline', opts.timeline || 'following', [['following', 'Following'], ['for-you', 'For you']], (v) => set('timeline', v)));
-      fields.push(choice('Following order', opts.order || 'recent', [['recent', 'Latest'], ['popular', 'Popular']], (v) => set('order', v)));
+      fields.push(choice('Timeline', opts.timeline || 'following', [['following', 'Following'], ['for-you', 'For you']], (v) => set('timeline', v, true)));
+      fields.push(choice('Following order', opts.order || 'recent', [['recent', 'Latest'], ['popular', 'Popular']], (v) => set('order', v, true)));
     }
     if (column.type === 'user') {
       fields.push(textField('Handle', opts.handle, (v) => { const h = cleanHandle(v); if (h) set('handle', h, true); }));
@@ -397,13 +802,11 @@ BH.startDeck = async () => {
       fields.push(textField('Search', opts.query, (v) => { if (v.trim()) set('query', v.trim(), true); }));
       fields.push(choice('Order', opts.top ? 'top' : 'latest', [['latest', 'Latest'], ['top', 'Top']], (v) => set('top', v === 'top', true)));
     }
-    if (column.type === 'list') fields.push(textField('Name', opts.name || '', (v) => set('name', v.trim())));
+    if (column.type === 'list') fields.push(textField('Name', opts.name || '', (v) => { set('name', v.trim()); renderNav(); }));
     if (tweets) {
       fields.push(check('Show Retweets', !opts.noRetweets, (v) => set('noRetweets', !v)));
       fields.push(check('Only Tweets with photos or video', Boolean(opts.mediaOnly), (v) => set('mediaOnly', v)));
       fields.push(textField('Hide Tweets containing', opts.exclude || '', (v) => set('exclude', v.trim()), 'word, another word'));
-    }
-    if (tweets) {
       fields.push(choice('Media size', opts.media || 'medium', [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large'], ['off', 'Off']], (v) => set('media', v)));
     }
     view.options.replaceChildren(...fields, el('div', { class: 'bh-options-actions' },
@@ -428,7 +831,7 @@ BH.startDeck = async () => {
     el('input', { type: 'text', value, placeholder, spellcheck: false, onchange: (e) => onchange(e.target.value),
       onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); } }));
 
-  // -------------------------------------------------------- drag to reorder
+  // ----------------------------------------- zero-reflow drag to reorder
 
   function startDrag(event, view) {
     if (event.button) return;
@@ -437,25 +840,60 @@ BH.startDeck = async () => {
     grip.setPointerCapture(event.pointerId);
     app.classList.add('is-dragging');
     view.root.classList.add('is-dragged');
+
+    const others = columns.map((c) => views.get(c.id).root);
+    const box = scroller.getBoundingClientRect();
+    let cachedScroll = -1;
+    let midpoints = [];
+    const refreshMidpoints = () => {
+      if (cachedScroll === scroller.scrollLeft) return;
+      cachedScroll = scroller.scrollLeft;
+      midpoints = others.map((node) => { const r = node.getBoundingClientRect(); return r.left + r.width / 2; });
+    };
+    refreshMidpoints();
+
     let target = null;
-    const move = (e) => {
-      const box = scroller.getBoundingClientRect();
-      if (e.clientX > box.right - 60) scroller.scrollLeft += 16;
-      if (e.clientX < box.left + 60) scroller.scrollLeft -= 16;
-      const others = columns.map((c) => views.get(c.id).root);
-      target = others.findIndex((node) => { const r = node.getBoundingClientRect(); return e.clientX < r.left + r.width / 2; });
-      if (target < 0) target = others.length;
+    let lastX = event.clientX;
+    let scrollRaf = 0;
+
+    const updateTarget = () => {
+      refreshMidpoints();
+      let next = midpoints.findIndex((mid) => lastX < mid);
+      if (next < 0) next = others.length;
+      if (next === target) return;
+      target = next;
       others.forEach((node, i) => {
         node.classList.toggle('drop-before', i === target);
         node.classList.toggle('drop-after', target === others.length && i === others.length - 1);
       });
     };
+
+    const edgeScroll = () => {
+      scrollRaf = 0;
+      let dx = 0;
+      if (lastX > box.right - 60) dx = 16;
+      else if (lastX < box.left + 60) dx = -16;
+      if (dx) {
+        scroller.scrollLeft += dx;
+        updateTarget();
+        scrollRaf = requestAnimationFrame(edgeScroll);
+      }
+    };
+
+    const move = (e) => {
+      lastX = e.clientX;
+      updateTarget();
+      if (!scrollRaf && (lastX > box.right - 60 || lastX < box.left + 60)) {
+        scrollRaf = requestAnimationFrame(edgeScroll);
+      }
+    };
     const finish = (e) => {
+      if (scrollRaf) cancelAnimationFrame(scrollRaf);
       grip.removeEventListener('pointermove', move);
       grip.removeEventListener('pointerup', finish);
       grip.removeEventListener('pointercancel', finish);
       app.classList.remove('is-dragging');
-      for (const { root: node } of views.values()) node.classList.remove('is-dragged', 'drop-before', 'drop-after');
+      for (const node of others) node.classList.remove('is-dragged', 'drop-before', 'drop-after');
       if (e.type !== 'pointerup' || target === null) return;
       const from = columns.findIndex((c) => c.id === view.column.id);
       moveColumn(view, (target > from ? target - 1 : target) - from);
@@ -473,26 +911,177 @@ BH.startDeck = async () => {
     else if (message.type === 'compose') openCompose(message.replyTo);
   }
 
-  function openPanel(view, path) {
-    toggleOptions(view, false);
+  function classifyDetailPath(path) {
+    const url = new URL(path, location.origin);
+    const parts = url.pathname.split('/').filter(Boolean);
+    const [a, b, c] = parts;
+    if (b === 'status' && /^\d+$/.test(c || '') && parts.length === 3) return { kind: 'tweet', tweetId: c };
+    if (a === 'i' && b === 'lists' && /^\d+$/.test(c || '') && parts.length === 3) return { kind: 'list', listId: c };
+    if (a === 'search' && url.searchParams.get('q')) return { kind: 'search', query: url.searchParams.get('q'), top: url.searchParams.get('f') !== 'live' };
+    if (a === 'hashtag' && b) return { kind: 'search', query: `#${decodeURIComponent(b)}`, top: false };
     const about = BH.describePath(path);
-    const panel = {};
+    if (about.column?.type === 'user') return { kind: 'user', handle: about.column.opts.handle, replies: Boolean(about.column.opts.replies) };
+    return { kind: 'iframe' };
+  }
+
+  function openPanel(view, path, { interactive = false } = {}) {
+    toggleOptions(view, false);
+    BH.render.closeMenu();
+    const about = BH.describePath(path);
+    const target = interactive ? { kind: 'iframe' } : classifyDetailPath(path);
+    const panel = { path, about, frame: null, feed: null, selectedIdx: -1, items: [], bottomCursor: '', loadingMore: false };
     const close = () => closePanel(view, panel);
-    const add = about.column && el('button', { type: 'button', class: 'bh-link', onclick: () => { close(); addColumn(about.column.type, about.column.opts); } }, 'Add column');
-    panel.frame = makeFrame({ role: 'detail', type: 'detail' }, path, about.title, (message) => {
-      if (message.type === 'ready') panel.root.classList.add('is-loaded');
-      else handleFrameRequest(view, message);
-    });
-    panel.root = el('div', { class: 'bh-panel', role: 'region', 'aria-label': about.title },
+
+    // Sleep underlying live iframe (or hibernate deeper iframe panels > 1 level).
+    if (view.frame) setFrameVisible(view.frame, false);
+    const prev = view.panels.at(-1);
+    if (prev?.frame) setFrameVisible(prev.frame, false);
+    if (view.panels.length >= 2) {
+      const deep = view.panels[view.panels.length - 2];
+      if (deep.frame) { dropFrame(deep.frame); deep.frame = null; deep.hibernated = true; }
+    }
+
+    const add = about.column && el('button', {
+      type: 'button', class: 'bh-link',
+      onclick: () => { close(); addColumn(about.column.type, about.column.opts); },
+    }, 'Add column');
+
+    const spinner = el('div', { class: 'bh-spinner is-active', role: 'status', 'aria-label': 'Loading' });
+    const body = el('div', { class: 'bh-column-body' }, spinner);
+    const titleSpan = el('span', {}, about.title);
+    panel.root = el('div', { class: 'bh-panel', role: 'region', 'aria-label': about.title, tabIndex: -1 },
       el('header', { class: 'bh-column-head' },
-        el('button', { type: 'button', class: 'bh-back', onclick: close }, BH.icon('back'), el('span', {}, about.title)),
+        el('button', { type: 'button', class: 'bh-back', onclick: close }, BH.icon('back'), titleSpan),
         add,
         el('a', { class: 'bh-head-button', href: path, target: '_blank', rel: 'noopener', title: 'Open in a new tab', 'aria-label': 'Open in a new tab' }, BH.icon('exit'))),
-      el('div', { class: 'bh-column-body' }, el('div', { class: 'bh-spinner', role: 'status', 'aria-label': 'Loading' }), panel.frame));
+      body);
+
+    const mountIframe = () => {
+      panel.feed?.remove();
+      panel.feed = null;
+      panel.frame = makeFrame({ role: 'detail', type: 'detail' }, path, about.title, (message) => {
+        if (message.type === 'ready') panel.root.classList.add('is-loaded');
+        else handleFrameRequest(view, message);
+      });
+      body.append(panel.frame);
+      trackFrameWindow(panel.frame);
+      const info = frames.get(panel.frame);
+      if (info) info.timer = setTimeout(() => panel.root.classList.add('is-loaded'), REVEAL_ANYWAY_AFTER);
+    };
+    panel.mountIframe = mountIframe;
+
     view.panels.push(panel);
     view.root.append(panel.root);
-    setTimeout(() => panel.root.classList.add('is-loaded'), REVEAL_ANYWAY_AFTER);
     panel.root.querySelector('.bh-back').focus({ preventScroll: true });
+
+    if (target.kind === 'iframe') {
+      mountIframe();
+      return;
+    }
+
+    // Native ultra-fast detail panel rendering (0 MB iframe!).
+    const feed = el('div', { class: 'bh-feed' });
+    panel.feed = feed;
+    body.append(feed);
+    const cb = makeRenderCallbacks(view);
+
+    const loadNativePanel = async () => {
+      try {
+        if (target.kind === 'tweet') {
+          const { items, bottomCursor } = await BH.api.fetchTweetDetail(target.tweetId);
+          panel.items = items;
+          panel.bottomCursor = bottomCursor;
+          const frag = document.createDocumentFragment();
+          for (const it of items) {
+            const node = BH.render.renderItem(it, cb, settings, { isDetail: true });
+            if (node) frag.append(node);
+          }
+          if (!items.length) frag.append(el('div', { class: 'bh-feed-status' }, el('p', {}, 'Tweet unavailable.')));
+          feed.replaceChildren(frag);
+          feed.querySelector('.bh-tweet.is-focal')?.scrollIntoView({ block: 'nearest' });
+        } else if (target.kind === 'user') {
+          const [profile, tl] = await Promise.all([
+            BH.api.fetchUserProfile(target.handle).catch(() => null),
+            BH.api.fetchColumn('user', { handle: target.handle, replies: target.replies }),
+          ]);
+          panel.items = tl.items;
+          panel.bottomCursor = tl.bottomCursor;
+          const frag = document.createDocumentFragment();
+          if (profile) frag.append(BH.render.renderProfileHeader(profile, cb));
+          for (const it of tl.items) {
+            if (it.isPromoted && settings.hideAds) continue;
+            const node = BH.render.renderItem(it, cb, settings, { isDetail: true });
+            if (node) frag.append(node);
+          }
+          feed.replaceChildren(frag);
+        } else if (target.kind === 'search') {
+          const tl = await BH.api.fetchColumn('search', { query: target.query, top: target.top });
+          panel.items = tl.items;
+          panel.bottomCursor = tl.bottomCursor;
+          const frag = document.createDocumentFragment();
+          for (const it of tl.items) {
+            if (it.isPromoted && settings.hideAds) continue;
+            const node = BH.render.renderItem(it, cb, settings, { isDetail: true });
+            if (node) frag.append(node);
+          }
+          if (!tl.items.length) frag.append(el('div', { class: 'bh-feed-status' }, el('p', {}, 'No results found.')));
+          feed.replaceChildren(frag);
+        } else if (target.kind === 'list') {
+          const [info, tl] = await Promise.all([
+            BH.api.fetchListInfo(target.listId).catch(() => null),
+            BH.api.fetchColumn('list', { listId: target.listId }),
+          ]);
+          if (info?.name) {
+            titleSpan.textContent = info.name;
+            if (about.column) about.column.opts.name = info.name;
+          }
+          panel.items = tl.items;
+          panel.bottomCursor = tl.bottomCursor;
+          const frag = document.createDocumentFragment();
+          for (const it of tl.items) {
+            if (it.isPromoted && settings.hideAds) continue;
+            const node = BH.render.renderItem(it, cb, settings, { isDetail: true });
+            if (node) frag.append(node);
+          }
+          feed.replaceChildren(frag);
+        }
+        panel.root.classList.add('is-loaded');
+        spinner.classList.remove('is-active');
+      } catch (err) {
+        console.warn('Native detail panel fell back to iframe:', err);
+        mountIframe();
+      }
+    };
+
+    feed.addEventListener('scroll', async () => {
+      if (!panel.bottomCursor || panel.loadingMore) return;
+      if (feed.scrollHeight - feed.scrollTop - feed.clientHeight > 450) return;
+      panel.loadingMore = true;
+      try {
+        const tl = target.kind === 'tweet'
+          ? await BH.api.fetchTweetDetail(target.tweetId, panel.bottomCursor)
+          : target.kind === 'user'
+            ? await BH.api.fetchColumn('user', { handle: target.handle, replies: target.replies }, panel.bottomCursor)
+            : target.kind === 'search'
+              ? await BH.api.fetchColumn('search', { query: target.query, top: target.top }, panel.bottomCursor)
+              : await BH.api.fetchColumn('list', { listId: target.listId }, panel.bottomCursor);
+        panel.bottomCursor = tl.bottomCursor && tl.bottomCursor !== panel.bottomCursor ? tl.bottomCursor : '';
+        const seen = new Set(panel.items.map((x) => x.id));
+        const frag = document.createDocumentFragment();
+        for (const it of tl.items) {
+          if (it.id && seen.has(it.id)) continue;
+          if (it.isPromoted && settings.hideAds) continue;
+          panel.items.push(it);
+          const node = BH.render.renderItem(it, cb, settings, { isDetail: true });
+          if (node) frag.append(node);
+        }
+        feed.append(frag);
+      } catch { /* ignore pagination failure */ } finally {
+        panel.loadingMore = false;
+      }
+    }, { passive: true });
+
+    loadNativePanel();
   }
 
   function closePanel(view, panel = view.panels.at(-1)) {
@@ -501,6 +1090,13 @@ BH.startDeck = async () => {
     for (const gone of view.panels.splice(at)) {
       gone.root.classList.add('is-leaving');
       setTimeout(() => { dropFrame(gone.frame); gone.root.remove(); }, calm() ? 0 : 180);
+    }
+    const exposed = view.panels.at(-1);
+    if (exposed) {
+      if (exposed.hibernated) { exposed.hibernated = false; exposed.mountIframe?.(); }
+      else if (exposed.frame) setFrameVisible(exposed.frame, view.onScreen && !document.hidden);
+    } else if (view.frame) {
+      setFrameVisible(view.frame, view.onScreen && !document.hidden);
     }
     focusColumn(view);
     return true;
@@ -521,16 +1117,20 @@ BH.startDeck = async () => {
       count.textContent = images.length > 1 ? `${at + 1} of ${images.length}` : '';
     };
     const many = images.length > 1;
-    const dialog = el('dialog', { class: 'bh-viewer', 'aria-label': 'Photo', onclick: (e) => { if (e.target === dialog || e.target.classList.contains('bh-stage')) dialog.close(); },
+    const dialog = el('dialog', {
+      class: 'bh-viewer', 'aria-label': 'Photo',
+      onclick: (e) => { if (e.target === dialog || e.target.classList.contains('bh-stage')) dialog.close(); },
       onclose: () => dialog.remove(),
-      onkeydown: (e) => { if (many && e.key === 'ArrowLeft') show(at - 1); if (many && e.key === 'ArrowRight') show(at + 1); e.stopPropagation(); } },
+      onkeydown: (e) => { if (many && e.key === 'ArrowLeft') show(at - 1); if (many && e.key === 'ArrowRight') show(at + 1); e.stopPropagation(); },
+    },
       iconButton('close', 'Close', () => dialog.close(), { class: 'bh-viewer-close' }),
       el('div', { class: 'bh-stage' },
         many && iconButton('back', 'Previous photo', () => show(at - 1), { class: 'bh-viewer-step' }),
         img,
         many && iconButton('next', 'Next photo', () => show(at + 1), { class: 'bh-viewer-step' })),
       el('footer', {}, count, original,
-        el('button', { type: 'button', class: 'bh-link', onclick: () => { dialog.close(); openPanel(view, path); } }, 'View Tweet')));
+        el('button', { type: 'button', class: 'bh-link', onclick: () => { dialog.close(); openPanel(view, path); } },
+          `View ${BH.render.word('tweet', settings.twitterWords)}`)));
     show(at);
     document.body.append(dialog);
     dialog.showModal();
@@ -538,51 +1138,88 @@ BH.startDeck = async () => {
 
   // --------------------------------------------------------- compose drawer
 
-  const compose = { frame: null, key: '' };
+  const compose = { frame: null, key: '', dropTimer: 0 };
 
-  function openCompose(replyTo = '') {
-    const key = replyTo || 'new';
+  function openCompose(replyTo = '', quoteUrl = '') {
+    clearTimeout(compose.dropTimer);
+    compose.dropTimer = 0;
+    const key = replyTo ? `reply:${replyTo}` : quoteUrl ? `quote:${quoteUrl}` : 'new';
+    const path = replyTo
+      ? `/intent/post?in_reply_to=${replyTo}`
+      : quoteUrl
+        ? `/intent/post?url=${encodeURIComponent(quoteUrl)}`
+        : '/compose/post';
     if (!compose.frame || compose.key !== key) {
       dropFrame(compose.frame);
       compose.key = key;
-      drawerTitle.textContent = replyTo ? 'Reply' : 'New Tweet';
+      const tw = settings.twitterWords;
+      drawerTitle.textContent = replyTo ? 'Reply' : quoteUrl ? BH.render.word('quote', tw) : `New ${BH.render.word('tweet', tw)}`;
       let opened = false;
-      compose.frame = makeFrame({ role: 'compose', type: 'compose' }, replyTo ? `/intent/post?in_reply_to=${replyTo}` : '/compose/post', 'Write a Tweet',
+      compose.frame = makeFrame({ role: 'compose', type: 'compose' }, path, 'Write a Tweet',
         (message, frame) => {
           if (message.type === 'ready') drawer.classList.add('is-loaded');
-          if (message.type !== 'path') return;
-          const writing = /^\/(?:compose|intent)\//.test(message.path);
-          opened ||= writing;
-          // X leaves the composer once the tweet is sent or discarded.
-          if (opened && !writing && frame === compose.frame && !/^\/i\/(?:jf|flow)\//.test(message.path)) {
-            setTimeout(() => { if (frame === compose.frame) { closeCompose(); dropFrame(frame); compose.frame = null; } }, 900);
+          else if (message.type === 'draft-state' && frame === compose.frame && !app.classList.contains('is-composing')) {
+            if (!message.drafting) {
+              clearTimeout(compose.dropTimer);
+              compose.dropTimer = setTimeout(() => {
+                if (frame === compose.frame && !app.classList.contains('is-composing')) {
+                  dropFrame(frame);
+                  compose.frame = null;
+                  compose.key = '';
+                }
+              }, COMPOSE_IDLE_DROP);
+            }
+          } else if (message.type === 'path') {
+            const writing = /^\/(?:compose|intent)\//.test(message.path);
+            opened ||= writing;
+            if (opened && !writing && frame === compose.frame && !/^\/i\/(?:jf|flow)\//.test(message.path)) {
+              setTimeout(() => { if (frame === compose.frame) { closeCompose(true); } }, 900);
+            }
           }
         });
       drawer.classList.remove('is-loaded');
+      drawerSpinner.classList.add('is-active');
       drawerBody.append(compose.frame);
-      setTimeout(() => drawer.classList.add('is-loaded'), REVEAL_ANYWAY_AFTER);
+      trackFrameWindow(compose.frame);
+      const info = frames.get(compose.frame);
+      if (info) info.timer = setTimeout(() => drawer.classList.add('is-loaded'), REVEAL_ANYWAY_AFTER);
+    } else {
+      setFrameVisible(compose.frame, true);
     }
     app.classList.add('is-composing');
     drawer.inert = false;
     composeButton.setAttribute('aria-expanded', 'true');
     compose.frame.focus();
   }
-  // Closing only hides the drawer, so an unfinished tweet is still there next time.
-  function closeCompose() {
+
+  // Closing hides the drawer, sleeps the composer, and frees its ~80 MB iframe if no draft exists.
+  function closeCompose(forceDrop = false) {
     app.classList.remove('is-composing');
     drawer.inert = true;
     composeButton.setAttribute('aria-expanded', 'false');
     if (document.activeElement === compose.frame) composeButton.focus();
+    if (!compose.frame) return;
+    if (forceDrop) {
+      clearTimeout(compose.dropTimer);
+      dropFrame(compose.frame);
+      compose.frame = null;
+      compose.key = '';
+      return;
+    }
+    setFrameVisible(compose.frame, false);
+    tell(compose.frame, 'check-draft');
   }
 
   // ---------------------------------------------------------------- dialogs
 
   function openDialog(title, className, ...content) {
     document.querySelector('dialog.bh-modal')?.close();
-    const dialog = el('dialog', { class: `bh-modal ${className}`, 'aria-label': title,
+    const dialog = el('dialog', {
+      class: `bh-modal ${className}`, 'aria-label': title,
       onclick: (e) => { if (e.target === dialog) dialog.close(); },
       onclose: () => { for (const frame of dialog.querySelectorAll('iframe')) dropFrame(frame); dialog.remove(); },
-      onkeydown: (e) => e.stopPropagation() },
+      onkeydown: (e) => e.stopPropagation(),
+    },
       el('div', { class: 'bh-modal-box' },
         el('header', {}, el('h2', {}, title), iconButton('close', 'Close', () => dialog.close(), { class: 'bh-head-button' })),
         ...content));
@@ -591,9 +1228,36 @@ BH.startDeck = async () => {
     return dialog;
   }
 
-  // Shows X's own page of your lists. It lives under your handle; when the deck
-  // has not seen that yet, /i/lists/add_member makes X forward to the same page.
-  function showLists(box, onpick) {
+  // Native instant list picker (~200ms, 0 MB iframe) with automatic iframe fallback.
+  async function showLists(box, onpick) {
+    const spinner = el('div', { class: 'bh-spinner is-active', role: 'status', 'aria-label': 'Loading' });
+    box.replaceChildren(spinner);
+    try {
+      const lists = await BH.api.fetchMyLists();
+      if (!box.isConnected) return;
+      if (!lists.length) {
+        box.replaceChildren(el('div', { class: 'bh-note', role: 'status' },
+          el('p', {}, 'You don’t have any lists yet. You can paste a list’s link above.')));
+        return;
+      }
+      const feed = el('div', { class: 'bh-feed' },
+        lists.map((l) => el('button', {
+          type: 'button', class: 'bh-list-pick',
+          onclick: () => onpick({ listId: l.listId, name: l.name }),
+        },
+          l.banner
+            ? el('img', { class: 'bh-list-thumb', src: BH.mediaUrl(l.banner, 'small'), alt: '', loading: 'lazy' })
+            : el('span', { class: 'bh-list-thumb' }, BH.icon('list')),
+          el('span', { class: 'bh-list-info' },
+            el('span', { class: 'bh-list-name' }, l.name),
+            el('span', { class: 'bh-list-sub' }, [l.members, l.ownerHandle && `@${l.ownerHandle}`, l.isPrivate && 'Private'].filter(Boolean).join(' · '))))));
+      box.replaceChildren(feed);
+    } catch {
+      showListsIframe(box, onpick);
+    }
+  }
+
+  function showListsIframe(box, onpick) {
     const addresses = [myHandle && `/${myHandle}/lists`, '/i/lists/add_member'].filter(Boolean);
     const attempt = () => {
       for (const old of box.querySelectorAll('iframe')) dropFrame(old);
@@ -604,7 +1268,7 @@ BH.startDeck = async () => {
           el('button', { type: 'button', class: 'bh-link', onclick: () => showLists(box, onpick) }, BH.icon('refresh'), 'Try again')));
         return;
       }
-      const spinner = el('div', { class: 'bh-spinner', role: 'status', 'aria-label': 'Loading' });
+      const spinner = el('div', { class: 'bh-spinner is-active', role: 'status', 'aria-label': 'Loading' });
       const frame = makeFrame({ role: 'lists', type: 'lists' }, address, 'Your lists', (message) => {
         if (message.type === 'handle') setHandle(message.handle);
         else if (message.type === 'pick-list') onpick({ listId: message.listId, name: message.name });
@@ -612,7 +1276,9 @@ BH.startDeck = async () => {
       });
       frame.classList.add('is-loading');
       box.replaceChildren(spinner, frame);
-      setTimeout(() => { if (frame.isConnected && frame.classList.contains('is-loading')) attempt(); }, REVEAL_ANYWAY_AFTER);
+      trackFrameWindow(frame);
+      const info = frames.get(frame);
+      if (info) info.timer = setTimeout(() => { if (frame.isConnected && frame.classList.contains('is-loading')) attempt(); }, REVEAL_ANYWAY_AFTER);
     };
     attempt();
   }
@@ -648,23 +1314,35 @@ BH.startDeck = async () => {
       };
       const problem = { handle: 'Enter a handle, like @nasa.', query: 'Enter something to search for.', list: 'That link has no list number in it. It should look like x.com/i/lists/12345.' }[info.needs];
       const submit = () => { const opts = read(); if (opts) finish(type, opts); else { error.textContent = problem; input.focus(); } };
-      const showPreview = () => {
+      const showPreview = async () => {
         const opts = read();
         error.textContent = opts ? '' : problem;
         if (!opts) return;
         for (const frame of preview.querySelectorAll('iframe')) dropFrame(frame);
-        const spinner = el('div', { class: 'bh-spinner', role: 'status', 'aria-label': 'Loading' });
-        const reveal = () => {
-          if (!frame.isConnected) return;
-          frame.classList.remove('is-loading');
-          spinner.remove();
-        };
-        const frame = makeFrame({ role: 'preview', type, opts }, info.path(opts), 'Preview', (message) => {
-          if (message.type === 'ready') reveal();
-        });
-        frame.classList.add('is-loading');
-        preview.replaceChildren(spinner, frame);
-        setTimeout(reveal, REVEAL_ANYWAY_AFTER);
+        const spinner = el('div', { class: 'bh-spinner is-active', role: 'status', 'aria-label': 'Loading' });
+        preview.replaceChildren(spinner);
+        try {
+          const tl = await BH.api.fetchColumn(type, opts);
+          if (!preview.isConnected) return;
+          const noopCb = { openPath: () => {}, openPhotos: () => {}, openCompose: () => {}, openInteractive: () => {} };
+          const feed = el('div', { class: 'bh-feed' });
+          for (const it of tl.items.slice(0, 8)) {
+            if (it.isPromoted && settings.hideAds) continue;
+            const node = BH.render.renderItem(it, noopCb, settings);
+            if (node) feed.append(node);
+          }
+          if (!feed.childElementCount) feed.append(el('div', { class: 'bh-feed-status' }, el('p', {}, 'No Tweets found.')));
+          preview.replaceChildren(feed);
+        } catch {
+          if (!preview.isConnected) return;
+          const reveal = () => { if (frame.isConnected) { frame.classList.remove('is-loading'); spinner.remove(); } };
+          const frame = makeFrame({ role: 'preview', type, opts }, info.path(opts), 'Preview', (m) => { if (m.type === 'ready') reveal(); });
+          frame.classList.add('is-loading');
+          preview.replaceChildren(spinner, frame);
+          trackFrameWindow(frame);
+          const finfo = frames.get(frame);
+          if (finfo) finfo.timer = setTimeout(reveal, REVEAL_ANYWAY_AFTER);
+        }
       };
       pane.replaceChildren(
         el('form', { class: 'bh-add-form', onsubmit: (e) => { e.preventDefault(); if (info.needs === 'list') submit(); else showPreview(); } },
@@ -681,7 +1359,21 @@ BH.startDeck = async () => {
   }
 
   function openSettings() {
-    const set = (key, value) => { settings = { ...settings, [key]: value }; save(); paintSettings(); };
+    const set = (key, value) => {
+      const prev = settings;
+      settings = { ...settings, [key]: value };
+      save();
+      paintSettings();
+      syncFramesConfig();
+      if (prev.hideAds !== settings.hideAds || prev.twitterWords !== settings.twitterWords) {
+        for (const view of views.values()) {
+          if (view.mode === 'native' && view.loadedOnce) {
+            updateNewBar(view);
+            renderNativeItems(view, { preserveScroll: true });
+          }
+        }
+      }
+    };
     const takeover = localStorage.getItem('bh.takeover') !== '0';
     openDialog('Settings', 'bh-settings', el('div', { class: 'bh-settings-body' },
       choice('Theme', settings.theme, [['dark', 'Dark'], ['light', 'Light']], (v) => set('theme', v)),
@@ -692,7 +1384,7 @@ BH.startDeck = async () => {
       check('Hide ads', settings.hideAds, (v) => set('hideAds', v)),
       check('Hide view counts', settings.hideViews, (v) => set('hideViews', v)),
       check('Hide paid blue ticks', settings.hidePaidChecks, (v) => set('hidePaidChecks', v)),
-      check('Say Tweet and Retweet', settings.twitterWords, (v) => { set('twitterWords', v); if (!v) showNotice('Reload to see X’s own wording again.', 'Reload', () => location.reload()); }),
+      check('Say Tweet and Retweet', settings.twitterWords, (v) => set('twitterWords', v)),
       check('Open the deck whenever I go to x.com', takeover, (v) => localStorage.setItem('bh.takeover', v ? '1' : '0'))));
   }
 
@@ -703,27 +1395,49 @@ BH.startDeck = async () => {
     openDialog('Keyboard shortcuts', 'bh-shortcuts', el('dl', {}, rows.map(([key, text]) => el('div', {}, el('dt', {}, key), el('dd', {}, text)))));
   }
 
-  function showNotice(text, action, onclick) {
+  let noticeTimer = 0;
+  function showNotice(text, action = '', onclick = null) {
+    clearTimeout(noticeTimer);
     document.querySelector('.bh-notice')?.remove();
     const notice = el('div', { class: 'bh-notice', role: 'status' }, el('span', {}, text),
-      el('button', { type: 'button', class: 'bh-link', onclick: () => { notice.remove(); onclick(); } }, action));
+      action && onclick && el('button', { type: 'button', class: 'bh-link', onclick: () => { notice.remove(); onclick(); } }, action));
     document.body.append(notice);
-    setTimeout(() => notice.remove(), 8000);
+    noticeTimer = setTimeout(() => notice.remove(), 6000);
   }
 
-  // --------------------------------------------------------------- keyboard
+  // ----------------------------------------- keyboard (deck + native J/K/L/T/R/Enter)
 
-  let current = -1;
+  let current = 0;
   const columnIndexOf = (frame) => columns.findIndex((c) => {
     const view = views.get(c.id);
     return view && (frame ? (view.frame === frame || view.panels.some((p) => p.frame === frame)) : view.root.matches(':focus-within'));
   });
+
+  function activeNativeContainer(view) {
+    const topPanel = view?.panels.at(-1);
+    if (topPanel) return topPanel.feed ? topPanel : null;
+    return view?.mode === 'native' && view.feed ? view : null;
+  }
+
+  function selectItem(container, idx, scroll = true) {
+    const nodes = container.feed?.querySelectorAll('.bh-tweet');
+    if (!nodes?.length) return null;
+    for (const prev of container.feed.querySelectorAll('.bh-tweet.is-selected')) prev.classList.remove('is-selected');
+    const clamped = Math.max(0, Math.min(nodes.length - 1, idx));
+    container.selectedIdx = clamped;
+    const node = nodes[clamped];
+    node.classList.add('is-selected');
+    if (scroll) node.scrollIntoView({ behavior: calm() ? 'instant' : 'smooth', block: 'nearest' });
+    return node;
+  }
+
   function pressKey(key, fromFrame = null) {
     const dialog = document.querySelector('dialog[open]');
     if (dialog) { if (key === 'Escape') dialog.close(); return; }
     const active = columnIndexOf(fromFrame);
     if (active >= 0) current = active;
     const go = (i) => { if (columns[i]) { current = i; showColumn(columns[i].id); } };
+
     if (key === 'n') openCompose();
     else if (key === 's') openAddColumn('search');
     else if (key === 'a') openAddColumn();
@@ -739,21 +1453,47 @@ BH.startDeck = async () => {
       if (options) toggleOptions(options, false);
       else if (app.classList.contains('is-composing')) closeCompose();
       else if (open) closePanel(open);
+    } else if (!fromFrame && columns[current]) {
+      const view = views.get(columns[current].id);
+      const container = activeNativeContainer(view);
+      if (!container) return;
+      if (key === 'j') selectItem(container, container.selectedIdx + 1);
+      else if (key === 'k') selectItem(container, container.selectedIdx <= 0 ? 0 : container.selectedIdx - 1);
+      else if (key === 'Enter' || key === 'l' || key === 't' || key === 'r') {
+        const node = container.feed.querySelector('.bh-tweet.is-selected')
+          || container.feed.querySelector('.bh-tweet.is-focal')
+          || selectItem(container, Math.max(0, container.selectedIdx));
+        if (!node) return;
+        const tweet = node._tweet;
+        if (key === 'Enter') { node.click(); return; }
+        if (!tweet) return;
+        const cb = makeRenderCallbacks(view);
+        if (key === 'l') BH.render.toggleLike(tweet, node, cb);
+        else if (key === 't') BH.render.toggleRetweet(tweet, node, cb);
+        else if (key === 'r') openCompose(tweet.id);
+      }
     }
   }
+
   addEventListener('keydown', (event) => {
-    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.target.closest?.('input, textarea, select')) {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.target.closest?.('input, textarea, select, [contenteditable]')) {
       if (event.key === 'Escape' && !event.isComposing) pressKey('Escape');
       return;
     }
     const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-    if (/^(?:[nsa?0-9]|Escape|ArrowLeft|ArrowRight)$/.test(key)) { event.preventDefault(); pressKey(key); }
+    if (/^(?:[nsajkltr?0-9]|Escape|Enter|ArrowLeft|ArrowRight)$/.test(key)) {
+      if (key === 'Enter' && event.target.closest?.('button, a')) return;
+      event.preventDefault();
+      pressKey(key);
+    }
   });
 
   // ----------------------------------------------------------------- layout
 
-  const composeButton = el('button', { type: 'button', class: 'bh-compose', title: 'New Tweet (N)', 'aria-label': 'New Tweet', 'aria-expanded': 'false',
-    onclick: () => (app.classList.contains('is-composing') ? closeCompose() : openCompose()) }, BH.icon('quill'), el('span', { class: 'bh-label' }, 'Tweet'));
+  const composeButton = el('button', {
+    type: 'button', class: 'bh-compose', title: 'New Tweet (N)', 'aria-label': 'New Tweet', 'aria-expanded': 'false',
+    onclick: () => (app.classList.contains('is-composing') ? closeCompose() : openCompose()),
+  }, BH.icon('quill'), el('span', { class: 'bh-label' }, 'Tweet'));
   const navList = el('div', { class: 'bh-nav-columns' });
   const navItem = (icon, label, onclick, hint = '') => el('button', { type: 'button', class: 'bh-nav', title: hint ? `${label} (${hint})` : label, 'aria-label': label, onclick },
     BH.icon(icon), el('span', { class: 'bh-label' }, label));
@@ -771,9 +1511,10 @@ BH.startDeck = async () => {
     navItem('exit', 'Regular X', () => open('/home?deck=0', '_blank', 'noopener')));
 
   const drawerTitle = el('h2', {}, 'New Tweet');
-  const drawerBody = el('div', { class: 'bh-column-body' }, el('div', { class: 'bh-spinner' }));
+  const drawerSpinner = el('div', { class: 'bh-spinner' });
+  const drawerBody = el('div', { class: 'bh-column-body' }, drawerSpinner);
   const drawer = el('aside', { class: 'bh-drawer', 'aria-label': 'Compose', inert: true },
-    el('header', { class: 'bh-column-head' }, drawerTitle, iconButton('close', 'Close', closeCompose, { class: 'bh-head-button' })), drawerBody);
+    el('header', { class: 'bh-column-head' }, drawerTitle, iconButton('close', 'Close', () => closeCompose(), { class: 'bh-head-button' })), drawerBody);
 
   const columnsRow = el('div', { class: 'bh-columns' });
   const empty = el('div', { class: 'bh-empty', hidden: true }, el('h2', {}, 'No columns yet'),
@@ -783,7 +1524,6 @@ BH.startDeck = async () => {
     el('a', { class: 'bh-button', href: '/i/flow/login?redirect_after_login=%2Fhome' }, 'Sign in'));
   const app = el('div', { class: 'bh-app' }, nav, drawer, el('div', { class: 'bh-content' }, signIn, scroller));
 
-  const navButton = (id) => navList.querySelector(`[data-id="${CSS.escape(id)}"]`);
   function renderNav() {
     navList.replaceChildren(...columns.map((column, i) => {
       const { title, sub } = columnTitle(column);
@@ -791,6 +1531,7 @@ BH.startDeck = async () => {
       const button = navItem(BH.TYPES[column.type].icon, label, () => { current = i; showColumn(column.id); }, i < 9 ? String(i + 1) : '');
       button.dataset.id = column.id;
       const view = views.get(column.id);
+      if (view) view.navButton = button;
       button.classList.toggle('has-new', Boolean(view?.waiting && !(view.atTop && settings.stream)));
       return button;
     }));
@@ -799,12 +1540,40 @@ BH.startDeck = async () => {
   function paintSettings() {
     root.dataset.bhTheme = settings.theme;
     root.dataset.bhWidth = settings.width;
+    root.toggleAttribute('data-bh-no-views', settings.hideViews);
+    root.toggleAttribute('data-bh-no-checks', settings.hidePaidChecks);
     root.style.setProperty('--bh-size', `${settings.fontSize}px`);
     app.classList.toggle('is-nav-open', settings.navExpanded);
     expandButton.setAttribute('aria-label', settings.navExpanded ? 'Collapse sidebar' : 'Expand sidebar');
     expandButton.title = settings.navExpanded ? 'Collapse sidebar' : 'Expand sidebar';
+    composeButton.querySelector('.bh-label').textContent = BH.render.word('tweet', settings.twitterWords);
+    BH.render.setAutoplay(settings.autoplay);
     for (const view of views.values()) setState(view, view);
   }
+
+  // Single storage listener for multi-tab sync (replaces N per-iframe storage listeners).
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    const nextSettings = changes.settings?.newValue ? { ...BH.DEFAULT_SETTINGS, ...changes.settings.newValue } : settings;
+    const nextColumns = Array.isArray(changes.columns?.newValue) ? changes.columns.newValue : columns;
+    if (JSON.stringify({ settings: nextSettings, columns: nextColumns }) === lastSavedJson) return;
+    if (changes.settings?.newValue) {
+      const prev = settings;
+      settings = nextSettings;
+      paintSettings();
+      syncFramesConfig();
+      if (prev.hideAds !== settings.hideAds || prev.twitterWords !== settings.twitterWords) {
+        for (const view of views.values()) {
+          if (view.mode === 'native' && view.loadedOnce) renderNativeItems(view, { preserveScroll: true });
+        }
+      }
+    }
+    if (Array.isArray(changes.columns?.newValue)) {
+      columns = nextColumns;
+      render();
+      syncFramesConfig();
+    }
+  });
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.bh === 'is-deck') sendResponse({ deck: true });
@@ -813,4 +1582,9 @@ BH.startDeck = async () => {
   document.body.replaceChildren(app);
   paintSettings();
   render();
+
+  // Fetch viewer handle cleanly in the background (~100ms, zero iframe).
+  if (BH.signedIn()) {
+    BH.api.fetchViewer().then((me) => { if (me?.handle) setHandle(me.handle); }).catch(() => {});
+  }
 };

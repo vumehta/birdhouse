@@ -1,4 +1,4 @@
-/* The deck around the columns. Sizes and colours follow TweetDeck circa 2021. */
+/* The deck and native TweetDeck columns. Sizes and colours follow TweetDeck circa 2021. */
 
 html[data-bh="deck"] {
   --side: #1c2938;
@@ -6,14 +6,19 @@ html[data-bh="deck"] {
   --panel: #15202b;
   --raised: #1c2938;
   --field: #10171e;
+  --hover: rgb(255 255 255 / 3%);
   --text: #f5f8fa;
   --muted: #8899a6;
   --faint: #657786;
   --line: #000;
   --edge: #38444d;
+  --thumb: #3d5466;
   --brand: #1da1f2;
   --bad: #e0245e;
+  --good: #17bf63;
+  --gold: #e2b719;
   --column: 310px;
+  --bh-size: 14px;
   color-scheme: dark;
   height: 100%;
   font: 400 14px/1.286 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, "Helvetica Neue", Arial, sans-serif;
@@ -25,11 +30,13 @@ html[data-bh="deck"][data-bh-theme="light"] {
   --panel: #fff;
   --raised: #fff;
   --field: #f5f8fa;
+  --hover: rgb(20 23 26 / 2.5%);
   --text: #14171a;
   --muted: #657786;
   --faint: #aab8c2;
   --line: #e1e8ed;
   --edge: #ccd6dd;
+  --thumb: #ccd6dd;
   color-scheme: light;
 }
 html[data-bh="deck"][data-bh-width="narrow"] { --column: 270px; }
@@ -99,6 +106,7 @@ html[data-bh="deck"] .bh-sidebar .bh-nav:hover { color: #fff; }
 .bh-column {
   position: relative; flex: none; display: flex; flex-direction: column; width: var(--column); height: 100%;
   background: var(--panel); overflow: hidden; counter-increment: bh-column; outline: 0;
+  contain: layout style size;
 }
 .bh-column.is-focused { box-shadow: 0 0 0 6px var(--muted); z-index: 1; }
 html[data-bh="deck"] .bh-column:focus-visible { outline: 0; }
@@ -124,18 +132,253 @@ html[data-bh="deck"] .bh-head-button { color: var(--brand); }
 .bh-head-button .bh-icon { width: 20px; height: 20px; }
 .bh-head-button:hover, .bh-link:hover { filter: brightness(1.2); }
 
-.bh-column-body { position: relative; flex: 1; min-height: 0; }
+.bh-column-body { position: relative; flex: 1; min-height: 0; contain: strict; }
 .bh-column-body iframe, .bh-preview iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--panel); }
+.bh-column-body iframe.is-occluded, .bh-panel iframe.is-occluded { visibility: hidden; pointer-events: none; }
 :is(.bh-column-body, .bh-preview) iframe.is-loading { opacity: 0; pointer-events: none; z-index: -1; }
 :is(.bh-panel, .bh-drawer):not(.is-loaded) iframe { opacity: 0; }
 .bh-panel iframe, .bh-drawer iframe { transition: opacity 120ms; }
 .bh-spinner { position: absolute; top: 60px; left: 50%; width: 22px; height: 22px; margin-left: -11px; box-sizing: border-box;
   border: 2px solid var(--edge); border-top-color: var(--brand); border-radius: 50%; animation: bh-spin 800ms linear infinite; }
-/* Only while something is loading in view. The browser redraws the whole deck on every
-   frame for a spinner that runs unseen, which took most of a CPU core and 400 MB. */
-.bh-spinner:not(:has(~ iframe)), .bh-column:not(.is-on-screen) .bh-spinner, .bh-app:not(.is-composing) .bh-drawer .bh-spinner,
+.bh-spinner:not(.is-active), .bh-column:not(.is-on-screen) .bh-spinner, .bh-app:not(.is-composing) .bh-drawer .bh-spinner,
 .bh-column.is-loaded > .bh-column-body > .bh-spinner, :is(.bh-panel, .bh-drawer).is-loaded .bh-spinner { display: none; }
 @keyframes bh-spin { to { transform: rotate(1turn); } }
+
+/* ---------- native feed & tweets */
+
+.bh-feed {
+  position: absolute; inset: 0; overflow-y: auto; overflow-x: hidden;
+  scrollbar-width: thin; scrollbar-color: var(--thumb) transparent;
+  font-size: var(--bh-size); line-height: 1.35;
+}
+.bh-new-bar {
+  position: sticky; top: 0; z-index: 2; display: block; width: 100%;
+  padding: 8px 10px; text-align: center; font-size: 13px; font-weight: 700;
+  color: var(--brand); background: var(--raised); border-bottom: 1px solid var(--line);
+}
+.bh-new-bar:hover { filter: brightness(1.1); }
+.bh-feed-status { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 13px; line-height: 1.45; }
+.bh-feed-status p { margin: 0 0 10px; }
+.bh-feed-more { padding: 14px; text-align: center; color: var(--muted); font-size: 12px; }
+.bh-section-head {
+  padding: 10px 12px 6px; font-size: 13px; font-weight: 700; color: var(--muted);
+  border-bottom: 1px solid var(--line); background: var(--panel);
+}
+
+.bh-tweet {
+  position: relative; padding: 8px 10px; border-bottom: 1px solid var(--line);
+  cursor: pointer; contain: layout style;
+  content-visibility: auto; contain-intrinsic-block-size: auto 135px;
+}
+.bh-tweet:hover { background: var(--hover); }
+.bh-tweet.is-selected { box-shadow: inset 3px 0 0 var(--brand); background: var(--hover); outline: 0; }
+.bh-tweet.is-focal { cursor: default; background: transparent; padding-block: 10px 12px; }
+.bh-tweet.is-focal:hover { background: transparent; }
+.bh-tweet.is-focal .bh-tweet-text { font-size: calc(var(--bh-size) + 2px); line-height: 1.4; }
+.bh-tweet.is-thread-below, .bh-tweet.is-thread-both { border-bottom-color: transparent; padding-bottom: 6px; }
+.bh-tweet.is-thread-below .bh-gutter::after, .bh-tweet.is-thread-both .bh-gutter::after {
+  content: ""; display: block; width: 2px; flex: 1; min-height: 12px; margin: 4px auto 0; background: var(--edge);
+}
+
+.bh-social {
+  display: flex; align-items: center; gap: 6px; margin: 0 0 4px 28px;
+  font-size: 12px; color: var(--muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.bh-social .bh-icon { width: 14px; height: 14px; color: var(--muted); }
+html[data-bh="deck"] .bh-social a { color: var(--muted); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.bh-social a:hover { text-decoration: underline; }
+
+.bh-tweet-row { display: flex; gap: 10px; align-items: stretch; }
+.bh-gutter { flex: none; width: 36px; display: flex; flex-direction: column; align-items: center; }
+.bh-avatar-link { display: block; width: 36px; height: 36px; }
+.bh-avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; background: var(--raised); display: block; }
+.bh-avatar.is-square, .bh-q-avatar.is-square, .bh-profile-av.is-square { border-radius: 6px; }
+
+.bh-tweet-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.bh-tweet-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+html[data-bh="deck"] .bh-author { display: inline-flex; align-items: center; gap: 3px; min-width: 0; flex: 0 1 auto; color: var(--text); }
+.bh-author:hover .bh-name { text-decoration: underline; }
+.bh-name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; min-width: 0; }
+.bh-handle { color: var(--muted); font-size: 0.92em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 2 auto; min-width: 0; }
+html[data-bh="deck"] .bh-time { flex: none; margin-inline-start: auto; font-size: 12px; color: var(--faint); white-space: nowrap; }
+.bh-time:hover { text-decoration: underline; }
+
+.bh-badge { display: inline-flex; flex: none; align-items: center; }
+.bh-badge .bh-icon { width: 14px; height: 14px; }
+.bh-badge.is-blue { color: var(--brand); }
+.bh-badge.is-gold { color: var(--gold); }
+.bh-badge.is-gov { color: var(--muted); }
+html[data-bh="deck"][data-bh-no-checks] .bh-badge.is-blue { display: none; }
+.bh-lock { display: inline-flex; flex: none; color: var(--muted); }
+.bh-lock .bh-icon { width: 13px; height: 13px; }
+
+.bh-reply-line { font-size: 12px; color: var(--muted); }
+.bh-tweet-text { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.bh-tweet-text.is-quote { font-size: 0.94em; }
+.bh-t-link:hover { text-decoration: underline; }
+.bh-show-more { align-self: flex-start; font-size: 12px; color: var(--brand); margin-top: 2px; }
+.bh-show-more:hover { text-decoration: underline; }
+
+/* ---------- native media & per-column crop sizes */
+
+.bh-attachments { margin-top: 4px; }
+.bh-column[data-bh-media="off"] .bh-feed > .bh-tweet .bh-attachments { display: none; }
+.bh-media-grid {
+  display: grid; gap: 2px; border-radius: 12px; overflow: hidden;
+  border: 1px solid var(--edge); background: var(--field);
+}
+.bh-media-grid.is-n1 { grid-template-columns: 1fr; }
+.bh-media-grid.is-n2 { grid-template-columns: 1fr 1fr; }
+.bh-media-grid.is-n3, .bh-media-grid.is-n4 { grid-template-columns: 1fr 1fr; grid-auto-rows: 1fr; }
+.bh-media-cell { position: relative; display: block; overflow: hidden; background: var(--field); min-height: 0; }
+.bh-media-cell img, .bh-video { display: block; width: 100%; height: 100%; object-fit: cover; }
+.bh-video { object-fit: contain; background: #000; max-height: 360px; }
+
+.bh-column[data-bh-media="medium"] .bh-feed > .bh-tweet .bh-media-grid.is-photo:not(.is-in-quote) { height: 130px; }
+.bh-column[data-bh-media="small"] .bh-feed > .bh-tweet .bh-media-grid:not(.is-in-quote) { height: 77px; width: 50%; }
+.bh-column[data-bh-media="large"] .bh-media-grid.is-n1 .bh-media-cell img,
+.bh-panel .bh-media-grid.is-n1 .bh-media-cell img { max-height: 360px; object-fit: cover; }
+.bh-column[data-bh-media="large"] .bh-media-grid:not(.is-n1),
+.bh-panel .bh-media-grid:not(.is-n1) { height: 180px; }
+.bh-media-grid.is-in-quote { height: 110px; margin-top: 4px; }
+.bh-media-grid.is-has-video:not(.is-in-quote) { max-height: 240px; }
+
+.bh-video-box { cursor: pointer; min-height: 120px; }
+.bh-column[data-bh-media="small"] .bh-feed > .bh-tweet .bh-video-box { min-height: 0; }
+.bh-play-btn {
+  position: absolute; inset: 0; margin: auto; width: 42px; height: 42px; border-radius: 50%;
+  display: grid; place-items: center; background: rgb(29 161 242 / 90%); color: #fff;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 45%);
+}
+.bh-play-btn .bh-icon { width: 20px; height: 20px; }
+.bh-dur-pill, .bh-alt-pill {
+  position: absolute; bottom: 6px; inset-inline-start: 6px; padding: 1px 5px; border-radius: 4px;
+  font-size: 11px; font-weight: 700; background: rgb(0 0 0 / 75%); color: #fff;
+}
+.bh-alt-pill { inset-inline-start: auto; inset-inline-end: 6px; }
+
+/* ---------- quote tweets, link cards, polls, community notes */
+
+.bh-quote {
+  margin-top: 4px; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 12px;
+  display: flex; flex-direction: column; gap: 3px; cursor: pointer;
+}
+.bh-quote:hover { background: var(--hover); }
+.bh-quote-head { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 0.92em; }
+.bh-q-avatar { width: 16px; height: 16px; border-radius: 50%; object-fit: cover; flex: none; }
+
+html[data-bh="deck"] .bh-card {
+  margin-top: 4px; display: flex; border: 1px solid var(--edge); border-radius: 12px;
+  overflow: hidden; color: var(--text); background: var(--panel);
+}
+.bh-card.is-large { flex-direction: column; }
+.bh-card:hover { background: var(--hover); }
+.bh-card-img { width: 84px; height: 84px; object-fit: cover; flex: none; background: var(--field); }
+.bh-card-img.is-large { width: 100%; height: 130px; }
+.bh-card-body { flex: 1; min-width: 0; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; justify-content: center; }
+.bh-card-domain { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bh-card-title { font-size: 13px; font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.bh-card-desc { font-size: 12px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+.bh-poll { margin-top: 4px; display: flex; flex-direction: column; gap: 5px; }
+.bh-poll-row {
+  position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 8px; border-radius: 6px; overflow: hidden; background: var(--field); font-size: 13px;
+}
+.bh-poll-bar { position: absolute; inset: 0 auto 0 0; background: rgb(29 161 242 / 22%); pointer-events: none; }
+.bh-poll-row.is-win .bh-poll-bar { background: rgb(29 161 242 / 40%); }
+.bh-poll-row.is-win .bh-poll-label, .bh-poll-row.is-win .bh-poll-pct { font-weight: 700; }
+.bh-poll-label, .bh-poll-pct { position: relative; z-index: 1; }
+.bh-poll-meta { font-size: 12px; color: var(--muted); }
+
+.bh-birdwatch {
+  margin-top: 4px; padding: 7px 9px; border: 1px solid var(--edge); border-radius: 10px;
+  background: var(--raised); font-size: 12px; line-height: 1.35;
+}
+.bh-birdwatch-head { display: flex; align-items: center; gap: 5px; font-weight: 700; margin-bottom: 3px; color: var(--brand); }
+.bh-birdwatch-head .bh-icon { width: 14px; height: 14px; }
+.bh-birdwatch p { margin: 0; color: var(--text); }
+
+.bh-focal-stats { margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--edge); font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 6px; }
+.bh-focal-counts { display: flex; flex-wrap: wrap; gap: 12px; }
+.bh-focal-counts strong { color: var(--text); }
+
+/* ---------- tweet actions */
+
+.bh-actions { display: flex; align-items: center; gap: 4px; margin: 4px 0 0 -4px; }
+.bh-act {
+  display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 5px; border-radius: 99px;
+  font-size: 12px; color: var(--muted);
+}
+.bh-act .bh-icon { width: 15px; height: 15px; }
+.bh-act-reply:hover { color: var(--brand); background: rgb(29 161 242 / 12%); }
+.bh-act-rt:hover, .bh-act-rt.is-active { color: var(--good); }
+.bh-act-rt:hover { background: rgb(23 191 99 / 12%); }
+.bh-act-like:hover, .bh-act-like.is-active { color: var(--bad); }
+.bh-act-like:hover { background: rgb(224 36 94 / 12%); }
+.bh-act-views { cursor: default; }
+html[data-bh="deck"][data-bh-no-views] .bh-act-views { display: none; }
+.bh-act-more { margin-inline-start: auto; }
+.bh-act-more:hover { color: var(--brand); background: rgb(29 161 242 / 12%); }
+
+/* ---------- notifications, trends, user profile, list picker */
+
+.bh-notif-icon { padding-top: 2px; }
+.bh-notif-icon .bh-icon { width: 20px; height: 20px; }
+.bh-notif-icon.is-like { color: var(--bad); }
+.bh-notif-icon.is-rt { color: var(--good); }
+.bh-notif-icon.is-follow, .bh-notif-icon.is-bell, .bh-notif-icon.is-note { color: var(--brand); }
+.bh-notif-avs { display: flex; gap: 4px; margin-bottom: 4px; }
+.bh-notif-av { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; }
+.bh-notif-head { display: flex; align-items: baseline; gap: 6px; }
+.bh-notif-msg { font-weight: 600; flex: 1; min-width: 0; }
+.bh-notif-sub { color: var(--muted); font-size: 0.92em; margin-top: 2px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+
+.bh-trend-row { display: flex; gap: 10px; align-items: center; }
+.bh-trend-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.bh-trend-domain, .bh-trend-meta { font-size: 12px; color: var(--muted); }
+.bh-trend-name { font-weight: 700; }
+.bh-trend-thumb { width: 58px; height: 58px; border-radius: 8px; object-fit: cover; flex: none; }
+
+.bh-profile { border-bottom: 1px solid var(--line); }
+.bh-profile-banner { width: 100%; height: 100px; object-fit: cover; display: block; background: var(--raised); }
+.bh-profile-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 4px; }
+.bh-profile-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.bh-profile-banner + .bh-profile-body .bh-profile-top { margin-top: -32px; }
+.bh-profile-av { width: 56px; height: 56px; border-radius: 50%; border: 3px solid var(--panel); object-fit: cover; background: var(--raised); }
+.bh-follow-btn { font-size: 13px; padding: 5px 14px !important; }
+.bh-profile-name { display: flex; align-items: center; gap: 4px; font-size: 16px; }
+.bh-profile-handle { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+.bh-follows-you { font-size: 11px; padding: 1px 5px; border-radius: 4px; background: var(--raised); color: var(--muted); }
+.bh-profile-bio { font-size: 13px; white-space: pre-wrap; margin-top: 2px; }
+.bh-profile-meta { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); margin-top: 2px; }
+.bh-profile-counts { display: flex; gap: 12px; font-size: 12px; color: var(--muted); margin-top: 4px; }
+.bh-profile-counts strong { color: var(--text); }
+
+.bh-list-pick {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 12px; text-align: start;
+  border-bottom: 1px solid var(--line);
+}
+.bh-list-pick:hover { background: rgb(29 161 242 / 14%); }
+.bh-list-thumb { width: 36px; height: 36px; border-radius: 8px; object-fit: cover; flex: none; background: var(--raised); display: grid; place-items: center; color: var(--brand); }
+.bh-list-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.bh-list-name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bh-list-sub { font-size: 12px; color: var(--muted); }
+
+/* ---------- floating popover menu */
+
+.bh-popmenu {
+  position: fixed; z-index: 20; min-width: 175px; padding: 4px 0;
+  border: 1px solid var(--edge); border-radius: 8px;
+  background: var(--raised); color: var(--text); box-shadow: 0 4px 16px rgb(0 0 0 / 45%);
+}
+.bh-popmenu-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 12px;
+  text-align: start; font-size: 13px;
+}
+.bh-popmenu-item:hover { background: var(--hover); }
+.bh-popmenu-item.is-danger { color: var(--bad); }
+.bh-popmenu-item .bh-icon { width: 16px; height: 16px; color: currentColor; }
 
 /* ---------- a tweet, profile or search opened over its column */
 
@@ -200,7 +443,7 @@ html[data-bh="deck"] .bh-type:is(:hover, .is-picked) { background: rgb(29 161 24
 .bh-button { display: inline-block; font-weight: 700; }
 html[data-bh="deck"] .bh-button { padding: 7px 16px; border: 1px solid var(--brand); border-radius: 100px; background: var(--brand); color: #fff; }
 html[data-bh="deck"] .bh-button.is-quiet { background: none; color: var(--brand); }
-.bh-preview { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+.bh-preview { position: relative; flex: 1; min-height: 0; overflow: hidden; background: var(--panel); }
 .bh-preview:empty { background: var(--field); }
 .bh-preview > .bh-note { padding: 24px 20px; text-align: center; line-height: 1.4; }
 .bh-note p { margin: 0 0 12px; }

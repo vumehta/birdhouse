@@ -1,5 +1,5 @@
-/* Restyles X inside a column. Everything is scoped to html[data-bh="frame"], an
-   attribute only the deck's own frames ever get, so normal X tabs are untouched. */
+/* Restyles X inside a Birdhouse iframe (Compose, Messages, interactive X view, fallback).
+   Scoped to html[data-bh="frame"] and free of expensive :has() selectors for O(1) style recalc. */
 
 /* ---------- colours and type: TweetDeck's palette through X's own variables */
 
@@ -43,11 +43,8 @@ html[data-bh="frame"] {
   --x-green-500: #17bf63;
   --bh-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, "Helvetica Neue", Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
   --x-font-sans: var(--bh-sans);
-  /* X's body text is 15px at scale 1. */
   --x-font-scale: calc(var(--bh-font-size, 14) / 15) !important;
   --x-timeline-max-width: 100%;
-  /* X paints this black with a stronger rule, and body is only one screen tall, so
-     without !important the column turns black as soon as you scroll. */
   background: var(--x-bg-primary) !important;
   scrollbar-width: thin;
   scrollbar-color: var(--bh-thumb) transparent;
@@ -63,6 +60,8 @@ html[data-bh="frame"] .letterforms-chirp { font-family: var(--bh-sans); font-fea
 html[data-bh="frame"] :is(
   [data-bh-trim],
   [data-bh-off],
+  [data-bh-hide],
+  [data-bottom-bar],
   [data-app-frame-nav],
   [data-compose-fab],
   [data-app-frame] aside,
@@ -74,7 +73,6 @@ html[data-bh="frame"] :is(
   [data-testid="GrokDrawer"],
   [data-testid="DMDrawer"]
 ) { display: none !important; }
-html[data-bh="frame"] div:has(> [data-bottom-bar]) { display: none !important; }
 
 html[data-bh="frame"]:is([data-bh-role="detail"], [data-bh-type="notifications"], [data-bh-type="mentions"], [data-bh-type="trending"])
   main :is([data-top-chrome], [data-page-header]) { display: none !important; }
@@ -98,8 +96,6 @@ html[data-bh="frame"][data-bh-role="lists"] [data-href*="/i/lists/"]:hover { bac
 html[data-bh="frame"][data-bh-role="lists"] [data-href*="/i/lists/"] > .gap-4 { gap: 10px; }
 html[data-bh="frame"][data-bh-role="lists"] [data-href*="/i/lists/"] .size-12 { width: 36px; height: 36px; }
 
-/* A strict filter can hide nearly everything X loads. The extra height keeps the
-   end of the list out of view, so X does not page through the whole timeline. */
 html[data-bh="frame"][data-bh-filtered] main section ul { min-height: 250vh; }
 
 /* ---------- a tweet: 36px avatar in a 46px gutter, 8px/10px padding, hairline */
@@ -108,21 +104,24 @@ html[data-bh="frame"] [role="article"][data-href] {
   padding: 8px 10px !important;
   border-bottom: 1px solid var(--bh-line);
   border-radius: 0;
+  contain: layout style;
 }
-html[data-bh="frame"] li:has(> [role="article"][data-href]) { border: 0; }
+html[data-bh="frame"] li[data-bh-row] {
+  border: 0;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 180px;
+}
 html[data-bh="frame"] [role="article"] > article { gap: 2px; }
 html[data-bh="frame"] [role="article"] > article > .flex { gap: 10px; }
-html[data-bh="frame"] [role="article"] > article .w-10:has(> [data-post-avatar]) { width: 36px; }
+html[data-bh="frame"] [data-bh-avatar-col] { width: 36px; }
 html[data-bh="frame"] [data-post-avatar] > * { width: 36px !important; height: 36px !important; }
 html[data-bh="frame"] [role="article"] .-ms-12 { margin-inline-start: -46px !important; gap: 10px; }
 html[data-bh="frame"] [role="article"] .-ms-12 .x-avatar { width: 36px !important; height: 36px !important; }
 html[data-bh="frame"] [role="article"] > article > .flex > .flex-1 { gap: 5px; }
 
-/* Name and handle on the left, time on the right, in a tweet and in one it quotes.
-   X puts a dot between them, and uses the same class for other lines, like a poll's
-   votes and time left. Those keep their dot. */
+/* Name and handle on the left, time on the right, in a tweet and in one it quotes. */
 html[data-bh="frame"] [role="article"] .\@container\/post { container-type: normal; }
-html[data-bh="frame"] [role="article"] :is(.\@container\/post > .x-middot-group, [id$="-attachments"] .x-middot-group:has(.x-avatar)) {
+html[data-bh="frame"] :is([role="article"] .\@container\/post > .x-middot-group, [data-bh-quote-meta]) {
   display: flex; flex: 1 1 auto; flex-wrap: nowrap;
   > :first-child { flex: 0 1 auto; min-width: 0; }
   > :not(:first-child) { padding-inline-start: 6px; }
@@ -130,7 +129,7 @@ html[data-bh="frame"] [role="article"] :is(.\@container\/post > .x-middot-group,
   > ::before { content: none !important; }
 }
 html[data-bh="frame"] [role="article"] .\@container\/post > .x-middot-group { align-items: flex-start; }
-html[data-bh="frame"] [role="article"] [id$="-attachments"] .x-middot-group:has(.x-avatar) > :nth-child(2) > * { font-size: 12px; color: var(--x-fg-tertiary); }
+html[data-bh="frame"] [data-bh-quote-meta] > :nth-child(2) > * { font-size: 12px; color: var(--x-fg-tertiary); }
 html[data-bh="frame"] [id$="-time"] { font-size: 12px; color: var(--x-fg-tertiary); }
 html[data-bh="frame"] [role="article"] .x-middot-group [id$="-author"] { overflow: hidden; }
 html[data-bh="frame"] [id$="-author"] a > div { font-weight: 700; }
@@ -147,42 +146,34 @@ html[data-bh="frame"] [role="article"] [id$="-counts"] .x-engagement-pill > :fir
 html[data-bh="frame"] [role="article"] [id$="-counts"] .w-9 { width: 24px; padding: 0; }
 html[data-bh="frame"] [role="article"] [id$="-counts"] button:not([aria-pressed="true"]) { color: var(--x-fg-secondary); }
 html[data-bh="frame"] [role="article"] [id$="-counts"] .x-animated-count-visual { font-size: 12px; }
-html[data-bh="frame"] [role="article"] [id$="-counts"] div:has(> [data-engagement-action="bookmark"]) { display: none; }
+html[data-bh="frame"] [role="article"] [id$="-counts"] [data-engagement-action="bookmark"] { display: none; }
 html[data-bh="frame"][data-bh-no-views] [data-engagement-action="generic"] { display: none !important; }
 
-/* X puts "more" top right. TweetDeck had it at the end of the actions. */
-html[data-bh="frame"] [role="article"][data-href] .\@container\/post > :last-child:has([aria-haspopup="menu"]) {
+html[data-bh="frame"] [data-bh-more] {
   position: absolute; inset-inline-end: 6px; bottom: 6px; z-index: 1; margin: 0;
 }
-html[data-bh="frame"] [role="article"][data-href] .\@container\/post > :last-child button { height: 24px; margin: 0; color: var(--x-fg-secondary); }
+html[data-bh="frame"] [data-bh-more] button { height: 24px; margin: 0; color: var(--x-fg-secondary); }
 
 /* ---------- badges: paid ticks go, business and government marks stay */
 
-html[data-bh="frame"][data-bh-no-checks] :is(
-  [role="button"]:has(> svg > use[href^="#icon-verified-premium"]),
-  div:has(> [role="button"]:only-child > svg > use[href^="#icon-verified-premium"])
-) { display: none !important; }
+html[data-bh="frame"][data-bh-no-checks] [data-bh-paid-check] { display: none !important; }
 
-/* ---------- media preview sizes, per column: 130px crop is TweetDeck's default.
-   A quoted tweet with a photo is an attachment too, and must not be cropped with it. */
+/* ---------- media preview sizes, per column */
 
 html[data-bh="frame"] [id$="-attachments"] { margin-top: 3px; }
 html[data-bh="frame"] [id$="-attachments"] > div { border-radius: 14px; }
-html[data-bh="frame"][data-bh-media="medium"]:not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"]):not(:has(video, .x-middot-group)) {
+html[data-bh="frame"][data-bh-media="medium"]:not([data-bh-role="detail"]) [data-bh-crop="photo"] {
   --bh-crop: 130px;
   height: var(--bh-crop) !important; aspect-ratio: auto !important; width: 100% !important; max-width: none !important;
 }
-html[data-bh="frame"][data-bh-media="small"]:not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"], video):not(:has(.x-middot-group)) {
+html[data-bh="frame"][data-bh-media="small"]:not([data-bh-role="detail"]) [data-bh-crop] {
   --bh-crop: 77px;
   height: var(--bh-crop) !important; aspect-ratio: auto !important; width: 50% !important;
 }
-html[data-bh="frame"]:is([data-bh-media="medium"], [data-bh-media="small"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"]):not(:has(.x-middot-group)) img {
+html[data-bh="frame"]:is([data-bh-media="medium"], [data-bh-media="small"]) :is([data-bh-crop="photo"], [data-bh-crop="mixed"]) img {
   width: 100%; height: 100%; object-fit: cover;
 }
-/* Several photos are a sideways-scrolling row, and X sets its height with padding, which
-   ignores the crop and spills over the buttons. Cap the row itself (it sticks out 2px at
-   the top and bottom), but leave a lower one alone so its photos still fit side by side. */
-html[data-bh="frame"]:is([data-bh-media="medium"], [data-bh-media="small"]):not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"]):not(:has(.x-middot-group)):has(> .flex-col > [style*="padding-bottom"]) {
+html[data-bh="frame"]:is([data-bh-media="medium"], [data-bh-media="small"]):not([data-bh-role="detail"]) [data-bh-crop="photo"][data-bh-crop-row] {
   height: auto !important; max-height: var(--bh-crop); overflow-y: clip;
   > .flex-col > [style*="padding-bottom"] > .absolute { max-height: calc(var(--bh-crop) + 4px); }
 }
