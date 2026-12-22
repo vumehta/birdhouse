@@ -68,7 +68,3 @@ If you turn the last one off, open the deck with the toolbar icon.
 ## Turn it off
 
 Use the switch on the Birdhouse card in `chrome://extensions`, or click **Remove** there. X goes back to normal, apart from the Following order described above.
-
-## Release a new version
-
-Raise `version` in `manifest.json` and push to `main`. GitHub then publishes a release with the zip, usually within a minute.
