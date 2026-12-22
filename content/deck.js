@@ -28,6 +28,9 @@ BH.startDeck = async () => {
 
   let { settings, columns } = await BH.loadState();
   let myHandle = '';
+  let unloading = false;
+  addEventListener('pagehide', () => { unloading = true; });
+  addEventListener('pageshow', () => { unloading = false; });
   const views = new Map();       // column id -> view
   const frames = new Map();      // iframe element -> { onMessage, timer }
   const frameByWin = new Map();  // contentWindow -> { frame, onMessage }
@@ -498,7 +501,7 @@ BH.startDeck = async () => {
         }).catch(() => {});
       }
     } catch (err) {
-      if (!views.has(view.column.id) || view.reqGen !== gen) return;
+      if (unloading || !views.has(view.column.id) || view.reqGen !== gen) return;
       if (err?.rateLimited) {
         limitedUntil.set(view.column.type, Date.now() + LIMITED_FOR);
         if (!view.loadedOnce) {
@@ -510,7 +513,7 @@ BH.startDeck = async () => {
         }
       } else {
         // Automatic graceful fallback to optimized X iframe if GraphQL ever fails.
-        console.warn(`Birdhouse native load fell back to iframe for ${view.column.type}:`, err);
+        console.info(`Birdhouse native load fell back to iframe for ${view.column.type}:`, err);
         view.forceIframe = true;
         view.mode = 'iframe';
         view.feed?.remove();
@@ -1292,8 +1295,8 @@ BH.startDeck = async () => {
         panel.root.classList.add('is-loaded');
         spinner.classList.remove('is-active');
       } catch (err) {
-        if (!view.panels.includes(panel)) return;
-        console.warn('Native detail panel fell back to iframe:', err);
+        if (unloading || !view.panels.includes(panel)) return;
+        console.info('Native detail panel fell back to iframe:', err);
         mountIframe();
       }
     };
