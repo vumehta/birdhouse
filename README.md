@@ -53,7 +53,6 @@ If you turn the last one off, open the deck with the toolbar icon.
 
 ## Good to know
 
-- **uBlock Origin:** Helium has it built in, and the two work together. Leave it on.
 - **Memory:** every column is a full X page, so a deck with many columns uses a lot of memory.
 - **One account:** the deck uses whichever account is signed in to x.com.
 - **Following order:** the first time the deck loads, it switches your Following tab to newest first. X remembers this, so regular X changes too. You can switch back in the Home column's options.

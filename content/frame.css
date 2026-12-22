@@ -118,15 +118,19 @@ html[data-bh="frame"] [role="article"] .-ms-12 { margin-inline-start: -46px !imp
 html[data-bh="frame"] [role="article"] .-ms-12 .x-avatar { width: 36px !important; height: 36px !important; }
 html[data-bh="frame"] [role="article"] > article > .flex > .flex-1 { gap: 5px; }
 
-/* Name and handle on the left, time on the right. */
+/* Name and handle on the left, time on the right, in a tweet and in one it quotes.
+   X puts a dot between them, and uses the same class for other lines, like a poll's
+   votes and time left. Those keep their dot. */
 html[data-bh="frame"] [role="article"] .\@container\/post { container-type: normal; }
-html[data-bh="frame"] [role="article"] .\@container\/post > .x-middot-group {
-  display: flex; flex: 1 1 auto; flex-wrap: nowrap; align-items: flex-start;
+html[data-bh="frame"] [role="article"] :is(.\@container\/post > .x-middot-group, [id$="-attachments"] .x-middot-group:has(.x-avatar)) {
+  display: flex; flex: 1 1 auto; flex-wrap: nowrap;
+  > :first-child { flex: 0 1 auto; min-width: 0; }
+  > :not(:first-child) { padding-inline-start: 6px; }
+  > :nth-child(2) { margin-inline-start: auto; }
+  > ::before { content: none !important; }
 }
-html[data-bh="frame"] [role="article"] .x-middot-group > :first-child { flex: 0 1 auto; min-width: 0; }
-html[data-bh="frame"] [role="article"] .x-middot-group > :has([id$="-time"]) { margin-inline-start: auto; padding-inline-start: 6px; }
-html[data-bh="frame"] [role="article"] .x-middot-group > ::before,
-html[data-bh="frame"] [role="article"] .x-middot-group > ::after { content: none !important; }
+html[data-bh="frame"] [role="article"] .\@container\/post > .x-middot-group { align-items: flex-start; }
+html[data-bh="frame"] [role="article"] [id$="-attachments"] .x-middot-group:has(.x-avatar) > :nth-child(2) > * { font-size: 12px; color: var(--x-fg-tertiary); }
 html[data-bh="frame"] [id$="-time"] { font-size: 12px; color: var(--x-fg-tertiary); }
 html[data-bh="frame"] [role="article"] .x-middot-group [id$="-author"] { overflow: hidden; }
 html[data-bh="frame"] [id$="-author"] a > div { font-weight: 700; }
@@ -159,17 +163,27 @@ html[data-bh="frame"][data-bh-no-checks] :is(
   div:has(> [role="button"]:only-child > svg > use[href^="#icon-verified-premium"])
 ) { display: none !important; }
 
-/* ---------- media preview sizes, per column: 130px crop is TweetDeck's default */
+/* ---------- media preview sizes, per column: 130px crop is TweetDeck's default.
+   A quoted tweet with a photo is an attachment too, and must not be cropped with it. */
 
 html[data-bh="frame"] [id$="-attachments"] { margin-top: 3px; }
 html[data-bh="frame"] [id$="-attachments"] > div { border-radius: 14px; }
-html[data-bh="frame"][data-bh-media="medium"]:not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"]):not(:has(video)) {
-  height: 130px !important; aspect-ratio: auto !important; width: 100% !important; max-width: none !important;
+html[data-bh="frame"][data-bh-media="medium"]:not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"]):not(:has(video, .x-middot-group)) {
+  --bh-crop: 130px;
+  height: var(--bh-crop) !important; aspect-ratio: auto !important; width: 100% !important; max-width: none !important;
 }
-html[data-bh="frame"][data-bh-media="small"]:not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"], video) {
-  height: 77px !important; aspect-ratio: auto !important; width: 50% !important;
+html[data-bh="frame"][data-bh-media="small"]:not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"], video):not(:has(.x-middot-group)) {
+  --bh-crop: 77px;
+  height: var(--bh-crop) !important; aspect-ratio: auto !important; width: 50% !important;
 }
-html[data-bh="frame"]:is([data-bh-media="medium"], [data-bh-media="small"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"]) img {
+html[data-bh="frame"]:is([data-bh-media="medium"], [data-bh-media="small"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"]):not(:has(.x-middot-group)) img {
   width: 100%; height: 100%; object-fit: cover;
+}
+/* Several photos are a sideways-scrolling row, and X sets its height with padding, which
+   ignores the crop and spills over the buttons. Cap the row itself (it sticks out 2px at
+   the top and bottom), but leave a lower one alone so its photos still fit side by side. */
+html[data-bh="frame"]:is([data-bh-media="medium"], [data-bh-media="small"]):not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"]):not(:has(.x-middot-group)):has(> .flex-col > [style*="padding-bottom"]) {
+  height: auto !important; max-height: var(--bh-crop); overflow-y: clip;
+  > .flex-col > [style*="padding-bottom"] > .absolute { max-height: calc(var(--bh-crop) + 4px); }
 }
 html[data-bh="frame"][data-bh-media="off"]:not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] { display: none; }
