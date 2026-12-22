@@ -149,13 +149,13 @@ BH.startDeck = async () => {
 
   // ---------------------------------------------------------------- columns
 
-  const isNativeColumn = (column) => BH.NATIVE_TYPES.has(column.type) && !views.get(column.id)?.forceIframe;
+  const isNativeColumn = (column) => !settings.useFrames && BH.NATIVE_TYPES.has(column.type) && !views.get(column.id)?.forceIframe;
 
   function createColumn(column) {
     const type = BH.TYPES[column.type];
     const view = {
       column,
-      mode: BH.NATIVE_TYPES.has(column.type) ? 'native' : 'iframe',
+      mode: !settings.useFrames && BH.NATIVE_TYPES.has(column.type) ? 'native' : 'iframe',
       forceIframe: false,
       frame: null,
       loading: null,
@@ -671,6 +671,51 @@ BH.startDeck = async () => {
     else loadIframe(view);
   }
 
+  function applyFrameMode() {
+    for (const view of views.values()) {
+      if (!BH.NATIVE_TYPES.has(view.column.type)) continue;
+      if (!settings.useFrames) view.forceIframe = false;
+      const wantNative = isNativeColumn(view.column);
+      if (wantNative && view.mode !== 'native') {
+        view.reqGen++;
+        dropFrame(view.frame);
+        dropFrame(view.loading);
+        view.frame = null;
+        view.loading = null;
+        view.resting = false;
+        view.mode = 'native';
+        view.loadedOnce = false;
+        view.fetching = false;
+        view.loadingMore = false;
+        view.root.classList.remove('is-loaded');
+        view.spinner.classList.remove('is-active');
+        setState(view, { atTop: true, waiting: false });
+        if (view.onScreen) loadNative(view, { isRefresh: true });
+      } else if (!wantNative && view.mode !== 'iframe') {
+        view.reqGen++;
+        view.feed?.remove();
+        view.feed = null;
+        view.newBar = null;
+        view.items = [];
+        view.pendingItems = [];
+        view.seenIds.clear();
+        view.topCursor = '';
+        view.bottomCursor = '';
+        view.loadedOnce = false;
+        view.fetching = false;
+        view.loadingMore = false;
+        view.mode = 'iframe';
+        view.root.classList.remove('is-loaded');
+        view.spinner.classList.remove('is-active');
+        setState(view, { atTop: true, waiting: false });
+        if (view.onScreen) loadSoon(view);
+      }
+    }
+    if (!settings.useFrames && !myHandle && BH.signedIn()) {
+      BH.api.fetchViewer().then((me) => { if (me?.handle) setHandle(me.handle); }).catch(() => {});
+    }
+  }
+
   function loadIframe(view) {
     dropFrame(view.loading);
     const { column } = view;
@@ -1115,7 +1160,7 @@ BH.startDeck = async () => {
     toggleOptions(view, false);
     BH.render.closeMenu();
     const about = BH.describePath(path);
-    const target = interactive ? { kind: 'iframe' } : classifyDetailPath(path);
+    const target = (interactive || settings.useFrames) ? { kind: 'iframe' } : classifyDetailPath(path);
     const panel = { path, about, frame: null, feed: null, selectedIdx: -1, items: [], bottomCursor: '', loadingMore: false };
     const close = () => closePanel(view, panel);
 
@@ -1445,6 +1490,7 @@ BH.startDeck = async () => {
 
   // Native instant list picker (~200ms, 0 MB iframe) with automatic iframe fallback.
   async function showLists(box, onpick) {
+    if (settings.useFrames) { showListsIframe(box, onpick); return; }
     const spinner = el('div', { class: 'bh-spinner is-active', role: 'status', 'aria-label': 'Loading' });
     box.replaceChildren(spinner);
     try {
@@ -1537,6 +1583,17 @@ BH.startDeck = async () => {
         for (const frame of preview.querySelectorAll('iframe')) dropFrame(frame);
         const spinner = el('div', { class: 'bh-spinner is-active', role: 'status', 'aria-label': 'Loading' });
         preview.replaceChildren(spinner);
+        const mountPreviewIframe = () => {
+          if (!preview.isConnected) return;
+          const reveal = () => { if (frame.isConnected) { frame.classList.remove('is-loading'); spinner.remove(); } };
+          const frame = makeFrame({ role: 'preview', type }, info.path(opts), 'Preview', (m) => { if (m.type === 'ready') reveal(); });
+          frame.classList.add('is-loading');
+          preview.replaceChildren(spinner, frame);
+          trackFrameWindow(frame);
+          const finfo = frames.get(frame);
+          if (finfo) finfo.timer = setTimeout(reveal, REVEAL_ANYWAY_AFTER);
+        };
+        if (settings.useFrames) { mountPreviewIframe(); return; }
         try {
           const tl = await BH.api.fetchColumn(type, opts);
           if (!preview.isConnected) return;
@@ -1550,14 +1607,7 @@ BH.startDeck = async () => {
           if (!feed.childElementCount) feed.append(el('div', { class: 'bh-feed-status' }, el('p', {}, 'No Tweets found.')));
           preview.replaceChildren(feed);
         } catch {
-          if (!preview.isConnected) return;
-          const reveal = () => { if (frame.isConnected) { frame.classList.remove('is-loading'); spinner.remove(); } };
-          const frame = makeFrame({ role: 'preview', type }, info.path(opts), 'Preview', (m) => { if (m.type === 'ready') reveal(); });
-          frame.classList.add('is-loading');
-          preview.replaceChildren(spinner, frame);
-          trackFrameWindow(frame);
-          const finfo = frames.get(frame);
-          if (finfo) finfo.timer = setTimeout(reveal, REVEAL_ANYWAY_AFTER);
+          mountPreviewIframe();
         }
       };
       pane.replaceChildren(
@@ -1581,7 +1631,8 @@ BH.startDeck = async () => {
       save();
       paintSettings();
       syncFramesConfig();
-      if (prev.hideAds !== settings.hideAds || prev.twitterWords !== settings.twitterWords) {
+      if (prev.useFrames !== settings.useFrames) applyFrameMode();
+      else if (prev.hideAds !== settings.hideAds || prev.twitterWords !== settings.twitterWords) {
         for (const view of views.values()) {
           if (view.mode === 'native' && view.loadedOnce) {
             updateNewBar(view);
@@ -1602,6 +1653,7 @@ BH.startDeck = async () => {
       check('Hide view counts', settings.hideViews, (v) => set('hideViews', v)),
       check('Hide paid blue ticks', settings.hidePaidChecks, (v) => set('hidePaidChecks', v)),
       check('Say Tweet and Retweet', settings.twitterWords, (v) => set('twitterWords', v)),
+      check('Use X’s own frames (higher RAM, no direct API calls)', settings.useFrames, (v) => set('useFrames', v)),
       check('Open the deck whenever I go to x.com', takeover, (v) => localStorage.setItem('bh.takeover', v ? '1' : '0'))));
   }
 
@@ -1782,7 +1834,8 @@ BH.startDeck = async () => {
       settings = nextSettings;
       paintSettings();
       syncFramesConfig();
-      if (prev.hideAds !== settings.hideAds || prev.twitterWords !== settings.twitterWords) {
+      if (prev.useFrames !== settings.useFrames) applyFrameMode();
+      else if (prev.hideAds !== settings.hideAds || prev.twitterWords !== settings.twitterWords) {
         for (const view of views.values()) {
           if (view.mode === 'native' && view.loadedOnce) {
             updateNewBar(view);
@@ -1824,7 +1877,7 @@ BH.startDeck = async () => {
   render();
 
   // Fetch viewer handle cleanly in the background (~100ms, zero iframe).
-  if (BH.signedIn()) {
+  if (BH.signedIn() && !settings.useFrames) {
     BH.api.fetchViewer().then((me) => { if (me?.handle) setHandle(me.handle); }).catch(() => {});
   }
 };
