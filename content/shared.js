@@ -12,7 +12,7 @@ BH.DEFAULT_SETTINGS = {
   hideViews: true,      // view counts arrived in December 2022
   hidePaidChecks: true, // keeps business and government marks
   twitterWords: true,   // Tweet / Retweet instead of Post / Repost
-  useFrames: false,     // use X's own iframes instead of direct GraphQL requests
+  useFrames: true,      // use X's own iframes instead of direct GraphQL requests
   navExpanded: false,
 };
 

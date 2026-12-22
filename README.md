@@ -2,7 +2,7 @@
 
 An extension for Helium, Brave and other Chromium browsers that turns x.com into a multi-column deck, styled after TweetDeck as it was before 2022.
 
-Columns run directly inside one lightweight deck page under your own X login, with X's own frames loaded only when needed (such as Compose, Messages, or an interactive X view). Birdhouse doesn't need X Premium and doesn't send anything anywhere. Your columns and settings are stored in your browser.
+By default, each column runs X’s own page frame under your login (with off-screen resting, paused occluded frames, downscaled media, and automatic Compose cleanup). You can also switch to a lightweight native GraphQL mode in **Settings** for much lower memory use. Birdhouse doesn't need X Premium and doesn't send anything anywhere. Your columns and settings are stored in your browser.
 
 ## Install
 
@@ -53,17 +53,18 @@ Theme, column width, font size, streaming of new Tweets, and video autoplay are 
 - Hide view counts
 - Hide paid blue ticks (business and government marks stay)
 - Say Tweet and Retweet
+- Use X’s own frames (higher RAM, no direct API calls)
 - Open the deck whenever I go to x.com
 
 If you turn the last one off, open the deck with the toolbar icon.
 
 ## Good to know
 
-- **Memory:** timeline columns render natively in one lightweight page (typically ~15–25 MB JS heap total instead of ~90 MB per column). X's own page frames are only loaded on demand for Compose (freed automatically when closed without a draft), Messages, or interactive views, and off-screen fallback frames are rested automatically.
+- **Memory:** by default Birdhouse runs X’s own frames (using ~60–90 MB per visible column, with off-screen columns rested automatically, occluded frames paused, media downscaled, and closed empty Compose frames freed). Turning off **Use X’s own frames** in Settings switches timelines to native rendering (~15–25 MB JS heap total).
 - **One account:** the deck uses whichever account is signed in to x.com.
-- **Following order:** Home defaults to Following sorted newest first, and can be switched to Popular or For you in the Home column's options without changing regular X.
-- **Updates:** each column looks for new Tweets about every 30 seconds, and searches about every 36, because X allows fewer requests for those. With several columns of the same kind, each one looks less often. Trending, Likes and Bookmarks look every two minutes. A column waits while you are scrolled down, moving the mouse over it, selecting text or playing a video with sound. Nothing updates while the tab is in the background; it catches up when you return.
-- **When X changes its site:** Birdhouse automatically discovers updated query definitions from X's own web bundle and falls back to restyled X frames if a native feed ever fails. Most of the code that depends on X's page or data structure is in `content/api.js`, `content/frame.js` and `content/frame.css`.
+- **Following order:** Home defaults to Following sorted newest first, and can be switched to Popular or For you in the Home column's options.
+- **Updates:** each column looks for new Tweets about every 30 seconds (with slight jitter), and searches about every 36, because X allows fewer requests for those. With several columns of the same kind, each one looks less often. Trending, Likes and Bookmarks look every two minutes. A column waits while you are scrolled down, moving the mouse over it, selecting text or playing a video with sound. Nothing updates while the tab is in the background; it catches up when you return.
+- **When X changes its site:** in native mode Birdhouse automatically discovers updated query definitions from X's own web bundle and falls back to restyled X frames if a feed ever fails. Most of the code that depends on X's page or data structure is in `content/api.js`, `content/frame.js` and `content/frame.css`.
 
 ## Turn it off
 
