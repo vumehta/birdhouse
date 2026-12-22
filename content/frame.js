@@ -266,6 +266,11 @@ BH.startFrame = (ctx) => {
   const inUse = () => performance.now() - lastTouch < 3000 || dialogOpen() || String(getSelection()) !== ''
     || [...document.querySelectorAll('video, audio')].some((media) => !media.paused && !media.muted);
 
+  // Whether this page can be unloaded while it is off screen without losing anything.
+  const drafting = () => [...document.querySelectorAll('textarea, [contenteditable]:not([contenteditable="false"])')]
+    .some((field) => (field.value ?? field.textContent).trim() !== '');
+  const canRest = () => atTop() && !inUse() && !drafting() && !document.pictureInPictureElement;
+
   function look() {
     if (!atTop() || inUse()) { say('looked', { result: 'later' }); return; }
     // X then selects the first tweet, which would take the keyboard away from
@@ -407,6 +412,33 @@ BH.startFrame = (ctx) => {
     }, { passive: true });
   }
 
+  // ------------------------------------------------------------- animations
+
+  // X's loading placeholders shimmer for as long as their picture has not loaded, and
+  // pictures further down only load once you get there. A shimmer nobody can see still
+  // makes the browser redraw every frame, so hold it until it comes into view.
+  const held = new Set();
+  function inView(animation) {
+    const box = animation.effect?.target?.getBoundingClientRect();
+    return !box || (box.bottom > -100 && box.top < window.innerHeight + 100);
+  }
+  function holdAnimations() {
+    for (const animation of held) {
+      if (animation.playState !== 'paused') held.delete(animation);
+      else if (inView(animation)) { held.delete(animation); animation.play(); }
+    }
+    for (const animation of document.getAnimations()) {
+      // X pauses and restarts its other animations itself, and that would no longer work.
+      if (!/skeleton/.test(animation.animationName) || animation.playState !== 'running' || inView(animation)) continue;
+      animation.pause();
+      held.add(animation);
+    }
+  }
+  let holdTimer = 0;
+  const holdSoon = () => { holdTimer ||= setTimeout(() => { holdTimer = 0; holdAnimations(); }, 100); };
+  addEventListener('animationstart', holdSoon, true);
+  addEventListener('scroll', holdSoon, { capture: true, passive: true });
+
   // ----------------------------------------------------------------- clicks
 
   function tweetPath(el) {
@@ -531,6 +563,7 @@ BH.startFrame = (ctx) => {
   addEventListener('message', (event) => {
     if (event.source !== window.parent || event.origin !== location.origin || event.data?.bh !== 1) return;
     if (event.data.type === 'look') look();
+    if (event.data.type === 'rest' && canRest()) say('can-rest');
     if (event.data.type === 'top') {
       newTweetsButton()?.click();
       window.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });

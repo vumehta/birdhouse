@@ -59,7 +59,7 @@ If you turn the last one off, open the deck with the toolbar icon.
 
 ## Good to know
 
-- **Memory:** every column is a full X page, so a deck with many columns uses a lot of memory.
+- **Memory:** every column is a full X page and takes about 90 MB. A column more than a screen away is unloaded after a minute, unless it is scrolled down, has a Tweet open or is playing something, and loads again when you get near it. This only happens while new Tweets are streaming.
 - **One account:** the deck uses whichever account is signed in to x.com.
 - **Following order:** the first time the deck loads, it switches your Following tab to newest first. X remembers this, so regular X changes too. You can switch back in the Home column's options.
 - **Updates:** each column looks for new Tweets about every 30 seconds, and searches about every 36, because X allows fewer requests for those. With several columns of the same kind, each one looks less often. Trending, Likes and Bookmarks look every two minutes, and a column with nothing in it yet reloads about every five. A column waits while you are scrolled down, moving the mouse over it, selecting text or playing a video with sound. Nothing updates while the tab is in the background; it catches up when you return.

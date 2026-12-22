@@ -131,6 +131,9 @@ html[data-bh="deck"] .bh-head-button { color: var(--brand); }
 .bh-panel iframe, .bh-drawer iframe { transition: opacity 120ms; }
 .bh-spinner { position: absolute; top: 60px; left: 50%; width: 22px; height: 22px; margin-left: -11px; box-sizing: border-box;
   border: 2px solid var(--edge); border-top-color: var(--brand); border-radius: 50%; animation: bh-spin 800ms linear infinite; }
+/* Only while something is loading in view. The browser redraws the whole deck on every
+   frame for a spinner that runs unseen, which took most of a CPU core and 400 MB. */
+.bh-spinner:not(:has(~ iframe)), .bh-column:not(.is-on-screen) .bh-spinner, .bh-app:not(.is-composing) .bh-drawer .bh-spinner,
 .bh-column.is-loaded > .bh-column-body > .bh-spinner, :is(.bh-panel, .bh-drawer).is-loaded .bh-spinner { display: none; }
 @keyframes bh-spin { to { transform: rotate(1turn); } }
 

@@ -20,6 +20,7 @@ BH.startDeck = async () => {
   const LIMITED_FOR = 5 * 60 * 1000;  // how long to leave a kind alone after X says "too many"
   const RELOAD_AFTER = 5 * 60 * 1000; // for pages that cannot look for new tweets
   const REVEAL_ANYWAY_AFTER = 9000;
+  const REST_AFTER = 60 * 1000;       // how long a column is far off screen before it is unloaded
 
   let { settings, columns } = await BH.loadState();
   let myHandle = '';
@@ -110,6 +111,8 @@ BH.startDeck = async () => {
     const type = BH.TYPES[column.type];
     const view = {
       column, frame: null, loading: null, atTop: true, waiting: false, touched: Date.now(), lookAt: 0, panels: [], strayed: false,
+      farSince: 0,    // when it went more than a screen away, or 0 while it is near
+      resting: false, // unloaded because it was far off screen
     };
 
     view.titleText = el('span', { class: 'bh-title-text' });
@@ -130,6 +133,7 @@ BH.startDeck = async () => {
       view.head, view.options, view.body);
     views.set(column.id, view);
     paintTitle(view);
+    onScreen.observe(view.root);
     nearby.observe(view.root);
     return view;
   }
@@ -141,14 +145,52 @@ BH.startDeck = async () => {
     view.root.setAttribute('aria-label', [title, sub].filter(Boolean).join(' '));
   }
 
-  // Only load columns that are on screen or one screen away.
+  // Only load a column once it is on screen.
+  const loadSoon = (view) => {
+    if (view.frame || view.loading) return;
+    enqueue(() => { if (views.has(view.column.id) && !view.frame && !view.loading) load(view); });
+  };
+  const onScreen = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const view = views.get(entry.target.dataset.id);
+      if (!view) continue;
+      view.root.classList.toggle('is-on-screen', entry.isIntersecting);
+      if (entry.isIntersecting) loadSoon(view);
+    }
+  });
+
+  // A loaded column takes about 90 MB, so unload the ones more than a screen away, and
+  // load them again when they come closer. The margin has to be scrollMargin: rootMargin
+  // does not reach past the edge of the row the columns scroll in.
   const nearby = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       const view = views.get(entry.target.dataset.id);
-      if (!entry.isIntersecting || !view || view.frame || view.loading) continue;
-      enqueue(() => { if (views.has(view.column.id) && !view.frame && !view.loading) load(view); });
+      if (!view) continue;
+      view.farSince = entry.isIntersecting ? 0 : Date.now();
+      if (entry.isIntersecting && view.resting) loadSoon(view);
     }
-  }, { rootMargin: '0px 100%' });
+  }, { scrollMargin: '0px 100%' });
+
+  // Only a column at the top with nothing going on, which would show its newest tweets
+  // anyway. The frame has the last word.
+  const canRest = (view) => view.farSince > 0 && view.frame && !view.loading && view.atTop && !view.panels.length
+    && view.options.hidden && view.backButton.hidden && view.column.type !== 'messages'
+    && document.activeElement !== view.frame && Date.now() >= (limitedUntil.get(view.column.type) || 0);
+  function restFarColumns(now) {
+    for (const view of views.values()) {
+      if (!canRest(view) || now - view.farSince < REST_AFTER) continue;
+      view.farSince = now; // if the frame says no, ask again later
+      tell(view.frame, 'rest');
+    }
+  }
+  function rest(view) {
+    if (!canRest(view) || !settings.stream) return;
+    dropFrame(view.frame);
+    view.frame = null;
+    view.resting = true;
+    view.root.classList.remove('is-loaded');
+    setState(view, { atTop: true, waiting: false });
+  }
 
   // Loads a fresh copy behind the current one and swaps when it has tweets to
   // show, so refreshing never flashes an empty column.
@@ -167,6 +209,7 @@ BH.startDeck = async () => {
         if (frame !== view.frame) return;
         view.touched = message.type === 'fresh' ? Date.now() : view.touched;
         if (message.type === 'looked') looked(view, message.result);
+        else if (message.type === 'can-rest') rest(view);
         else if (message.type === 'limited') limitedUntil.set(column.type, Date.now() + LIMITED_FOR);
         else if (message.type === 'state') setState(view, message);
         else if (message.type === 'path') setStrayed(view, message.path, base);
@@ -174,6 +217,7 @@ BH.startDeck = async () => {
       });
     next.classList.add('is-loading');
     view.loading = next;
+    view.resting = false;
     view.touched = Date.now();
     view.body.append(next);
     const reveal = () => {
@@ -186,6 +230,8 @@ BH.startDeck = async () => {
       view.root.classList.add('is-loaded');
       setStrayed(view, '', base);
       setState(view, firstState);
+      // You went to this column before it was loaded: give its page the keyboard.
+      if (document.activeElement === view.root) next.focus({ preventScroll: true });
     };
     // Sign-in prompts, empty searches and errors never count as "ready".
     setTimeout(reveal, REVEAL_ANYWAY_AFTER);
@@ -234,6 +280,7 @@ BH.startDeck = async () => {
   setInterval(() => {
     if (document.hidden || !settings.stream) return;
     const now = Date.now();
+    restFarColumns(now);
     const [view] = [...views.values()]
       .filter((v) => v.frame && !v.loading && v.atTop && v.column.type !== 'messages'
         && now >= v.lookAt && now >= (limitedUntil.get(v.column.type) || 0))
@@ -256,6 +303,7 @@ BH.startDeck = async () => {
     const wanted = new Set(columns.map((c) => c.id));
     for (const [id, view] of views) {
       if (wanted.has(id)) continue;
+      onScreen.unobserve(view.root);
       nearby.unobserve(view.root);
       for (const panel of view.panels) dropFrame(panel.frame);
       dropFrame(view.frame);
