@@ -76,8 +76,8 @@ BH.startFrame = (ctx) => {
   function trimAboveTimeline() {
     const main = document.querySelector('main');
     const first = main?.querySelector(TWEET);
-    if (!first) return;
-    if (first === lastTrimTweet && first.isConnected) return;
+    if (!first) return false;
+    if (first === lastTrimTweet && first.isConnected) return true;
     lastTrimTweet = first;
     const section = first.closest('section');
     let list = first.closest('ul, ol');
@@ -97,6 +97,7 @@ BH.startFrame = (ctx) => {
     for (const el of hide) {
       if (!trimmedSet.has(el)) { el.setAttribute('data-bh-trim', ''); trimmedSet.add(el); }
     }
+    return true;
   }
 
   // --------------------------------------------------------- home: Following
@@ -220,7 +221,7 @@ BH.startFrame = (ctx) => {
 
     const counts = tweet.querySelector('[id$="-counts"]');
     const bmWrap = counts?.querySelector('[data-engagement-action="bookmark"]')?.parentElement;
-    if (bmWrap?.tagName === 'DIV') bmWrap.setAttribute('data-bh-hide', '');
+    if (bmWrap && bmWrap !== counts && bmWrap.tagName === 'DIV') bmWrap.setAttribute('data-bh-hide', '');
 
     const postContainer = tweet.querySelector('.\\@container\\/post');
     const lastChild = postContainer?.lastElementChild;
@@ -508,7 +509,9 @@ BH.startFrame = (ctx) => {
     last = performance.now();
 
     if (isTimeline && ctx.type === 'home' && pickHomeTimeline() && ready) pickHomeOrder();
-    if (isTimeline && BH.TWEET_TYPES.has(ctx.type) && trimDirty) { trimAboveTimeline(); trimDirty = false; }
+    if (isTimeline && BH.TWEET_TYPES.has(ctx.type) && (trimDirty || !lastTrimTweet?.isConnected)) {
+      if (trimAboveTimeline()) trimDirty = false;
+    }
     reportHandle();
 
     const strict = updateFilteredFlag();
@@ -589,6 +592,12 @@ BH.startFrame = (ctx) => {
       }
       if (ctx.role === 'lists') listsDirty = true;
     }
+    if (isHidden && dirtyElements.size > 400) {
+      fullFilterDirty = true;
+      dirtyElements.clear();
+      dirtyTweets.clear();
+      dirtyText.clear();
+    }
     if (any) schedule();
   });
   domObserver.observe(root, { childList: true, subtree: true, characterData: true });
@@ -600,7 +609,7 @@ BH.startFrame = (ctx) => {
         scrollTimer = setTimeout(() => {
           scrollTimer = 0;
           if (!document.body || isHidden) return;
-          reportState(atTop(), Boolean(lastWaiting));
+          stream();
         }, 120);
       }
     }, { passive: true });
@@ -612,9 +621,28 @@ BH.startFrame = (ctx) => {
   const animVisible = new WeakMap();
   const observedAnims = new Set();
 
+  function dropAnimTarget(el) {
+    animTargets.delete(el);
+    observedAnims.delete(el);
+    animIO.unobserve(el);
+  }
+
+  function pruneDetachedAnims() {
+    for (const el of observedAnims) {
+      if (!el.isConnected) { dropAnimTarget(el); continue; }
+      const anims = animTargets.get(el);
+      if (!anims) { dropAnimTarget(el); continue; }
+      for (const a of anims) {
+        if (a.playState === 'finished' || a.playState === 'idle') anims.delete(a);
+      }
+      if (!anims.size) dropAnimTarget(el);
+    }
+  }
+
   const animIO = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       const el = entry.target;
+      if (!el.isConnected) { dropAnimTarget(el); continue; }
       const show = entry.isIntersecting && !isHidden;
       animVisible.set(el, entry.isIntersecting);
       const anims = animTargets.get(el);
@@ -624,12 +652,13 @@ BH.startFrame = (ctx) => {
         if (show) { if (a.playState === 'paused') a.play(); }
         else if (a.playState === 'running') a.pause();
       }
-      if (!anims.size) { animTargets.delete(el); observedAnims.delete(el); animIO.unobserve(el); }
+      if (!anims.size) dropAnimTarget(el);
     }
   }, { rootMargin: '100px 0px' });
 
   addEventListener('animationstart', (event) => {
     if (!/skeleton/i.test(event.animationName) || !(event.target instanceof Element)) return;
+    if (observedAnims.size > 40) pruneDetachedAnims();
     const el = event.target;
     let set = animTargets.get(el);
     if (!set) {
@@ -646,6 +675,19 @@ BH.startFrame = (ctx) => {
     }
   }, true);
 
+  const onAnimDone = (event) => {
+    if (!(event.target instanceof Element)) return;
+    const el = event.target;
+    const anims = animTargets.get(el);
+    if (!anims) return;
+    for (const a of anims) {
+      if (!el.isConnected || a.playState === 'finished' || a.playState === 'idle') anims.delete(a);
+    }
+    if (!el.isConnected || !anims.size) dropAnimTarget(el);
+  };
+  addEventListener('animationend', onAnimDone, true);
+  addEventListener('animationcancel', onAnimDone, true);
+
   function setVisibility(visible) {
     if (isHidden === !visible) return;
     if (!visible && hasPlayingAudio()) return; // keep audio playing undisturbed
@@ -653,18 +695,21 @@ BH.startFrame = (ctx) => {
     root.toggleAttribute('data-bh-hidden', isHidden);
     document.dispatchEvent(new Event('bh:vis'));
     for (const el of observedAnims) {
+      if (!el.isConnected) { dropAnimTarget(el); continue; }
       const anims = animTargets.get(el);
-      if (!anims) continue;
+      if (!anims) { dropAnimTarget(el); continue; }
       for (const a of anims) {
+        if (a.playState === 'finished' || a.playState === 'idle') { anims.delete(a); continue; }
         if (isHidden && a.playState === 'running') a.pause();
         else if (!isHidden && animVisible.get(el) !== false && a.playState === 'paused') a.play();
       }
+      if (!anims.size) dropAnimTarget(el);
     }
     if (isHidden) {
       for (const v of document.querySelectorAll('video')) {
         if (v.muted && !v.paused) v.pause();
       }
-    } else if (dirtyElements.size || dirtyTweets.size || dirtyText.size || !fullInitDone) {
+    } else if (dirtyElements.size || dirtyTweets.size || dirtyText.size || fullFilterDirty || !fullInitDone) {
       schedule();
     }
   }
@@ -742,6 +787,29 @@ BH.startFrame = (ctx) => {
     }
   }, true);
 
+  // Middle-click on a tweet opens it in a new tab (letting native <a> links open themselves).
+  const middleClickTweetPath = (event) => {
+    if (event.button !== 1 || ctx.role === 'compose' || ctx.role === 'lists' || ctx.type === 'messages') return null;
+    const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+    if (!target) return null;
+    const hit = target.closest('a[href], button, input, textarea, select, video, audio, [contenteditable], '
+      + '[role="button"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="slider"], [role="dialog"], [data-href], [data-testid="tweet"]');
+    if (!hit || !hit.matches('[data-href], [data-testid="tweet"]')) return null;
+    return tweetPath(hit);
+  };
+  addEventListener('mousedown', (event) => {
+    if (!middleClickTweetPath(event)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
+  addEventListener('auxclick', (event) => {
+    const path = middleClickTweetPath(event);
+    if (!path) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    BH.openInNewTab(path, event.shiftKey);
+  }, true);
+
   // --------------------------------------------------------------- keyboard
 
   const DECK_KEYS = new Set(['n', 's', 'a', '?', 'ArrowLeft', 'ArrowRight', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
@@ -778,7 +846,7 @@ BH.startFrame = (ctx) => {
 
   // ------------------------------------------------------------------ video
 
-  let lastPress = 0;
+  let lastPress = -Infinity;
   addEventListener('pointerdown', () => { lastPress = performance.now(); }, { capture: true, passive: true });
   addEventListener('keydown', (event) => { if (event.isTrusted) lastPress = performance.now(); }, { capture: true, passive: true });
   document.addEventListener('play', (event) => {

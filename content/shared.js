@@ -62,6 +62,21 @@ BH.internalPath = (href) => {
   return url.pathname.replace(/^\/+/, '/') + url.search;
 };
 
+// Opens a path or http(s) URL in a new background tab (or foreground when active is true).
+BH.openInNewTab = (pathOrUrl, active = false) => {
+  if (!pathOrUrl) return;
+  let url;
+  try { url = new URL(pathOrUrl, location.origin).href; } catch { return; }
+  if (!/^https?:\/\//.test(url)) return;
+  try {
+    chrome.runtime.sendMessage({ bh: 'open-tab', url, active }, () => {
+      if (chrome.runtime.lastError) open(url, '_blank', 'noopener');
+    });
+  } catch {
+    open(url, '_blank', 'noopener');
+  }
+};
+
 // First path segments that are X's own pages and not somebody's handle.
 const RESERVED = new Set(['home', 'explore', 'search', 'notifications', 'messages', 'i', 'settings', 'compose',
   'intent', 'hashtag', 'login', 'logout', 'signup', 'tos', 'privacy', 'about', 'jobs', 'download', 'account', 'lists']);

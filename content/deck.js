@@ -21,6 +21,7 @@ BH.startDeck = async () => {
   const COMPOSE_IDLE_DROP = 4000;
   const MAX_COLUMN_ITEMS = 120;
   const MAX_SEEN_IDS = 1500;
+  const MAX_PENDING_ITEMS = 200;
   const INITIAL_RENDER = 20;
   const RENDER_STEP = 20;
   const MAX_DOM_AT_TOP = 36;
@@ -166,6 +167,7 @@ BH.startDeck = async () => {
       bottomCursor: '',
       loadingMore: false,
       fetching: false,
+      reqGen: 0,
       loadedOnce: false,
       lastTouch: 0,
       selectedIdx: -1,
@@ -221,6 +223,29 @@ BH.startDeck = async () => {
       openPhotos: (data) => openPhotos(data, view),
       openCompose: (replyTo) => openCompose(replyTo),
       openComposeQuote: (tweetUrl) => openCompose('', tweetUrl),
+      onDelete: (tweetId) => {
+        const rm = (arr) => {
+          const i = arr.findIndex((it) => it.id === tweetId);
+          if (i >= 0) arr.splice(i, 1);
+          return i >= 0;
+        };
+        for (const v of views.values()) {
+          if (rm(v.items) && v.renderedIndex > 0) v.renderedIndex--;
+          if (rm(v.pendingItems)) {
+            updateNewBar(v);
+            setState(v, { atTop: v.atTop, waiting: countVisiblePending(v) > 0 });
+          }
+          if (v !== view && v.feed) {
+            v.feed.querySelector(`.bh-tweet[data-id="${CSS.escape(tweetId)}"]`)?.remove();
+          }
+          for (const p of v.panels) {
+            rm(p.items);
+            if (v !== view && p.feed) {
+              p.feed.querySelector(`.bh-tweet[data-id="${CSS.escape(tweetId)}"]`)?.remove();
+            }
+          }
+        }
+      },
       notify: (text) => showNotice(text),
     };
   }
@@ -247,8 +272,10 @@ BH.startDeck = async () => {
     if (!view.feed) return;
     const top = view.feed.scrollTop < 30;
     if (top !== view.atTop) {
-      setState(view, { atTop: top, waiting: view.pendingItems.length > 0 });
-      if (top && settings.stream && view.pendingItems.length > 0) flushPending(view, false);
+      setState(view, { atTop: top, waiting: countVisiblePending(view) > 0 });
+      if (top && settings.stream && view.pendingItems.length > 0 && String(getSelection()) === '') {
+        flushPending(view, false);
+      }
     }
     // Progressive render from already-fetched items first, then fetch next page.
     const remaining = view.feed.scrollHeight - view.feed.scrollTop - view.feed.clientHeight;
@@ -312,9 +339,20 @@ BH.startDeck = async () => {
     if (view.selectedIdx >= 0) selectItem(view, view.selectedIdx, false);
   }
 
+  function countVisiblePending(view) {
+    if (!view.pendingItems.length) return 0;
+    const exclude = BH.render.parseExclude(view.column.opts);
+    const applyTimeline = BH.TWEET_TYPES.has(view.column.type);
+    let n = 0;
+    for (const it of view.pendingItems) {
+      if (BH.render.matchesFilter(it, view.column.opts, settings, exclude, applyTimeline)) n++;
+    }
+    return n;
+  }
+
   function updateNewBar(view) {
     if (!view.newBar) return;
-    const n = view.pendingItems.length;
+    const n = countVisiblePending(view);
     if (n > 0) {
       const w = BH.render.word(n === 1 ? 'tweet' : 'tweets', settings.twitterWords);
       view.newBar.textContent = `Show ${n} new ${w}`;
@@ -333,15 +371,76 @@ BH.startDeck = async () => {
     }
   }
 
+  function findInsertIndex(items) {
+    const idx = items.findIndex((it) => !it.pinned);
+    return idx < 0 ? items.length : idx;
+  }
+
+  function prependItemsAtTop(view, added) {
+    if (!added.length) return;
+    const insertAt = findInsertIndex(view.items);
+    view.items.splice(insertAt, 0, ...added);
+    if (view.items.length > MAX_COLUMN_ITEMS) view.items.length = MAX_COLUMN_ITEMS;
+    view.renderedIndex = Math.min(view.items.length, view.renderedIndex + added.length);
+
+    if (!view.feed) return;
+    const exclude = BH.render.parseExclude(view.column.opts);
+    const applyTimeline = BH.TWEET_TYPES.has(view.column.type);
+    const cb = makeRenderCallbacks(view);
+    const frag = document.createDocumentFragment();
+    let visibleAdded = 0;
+    for (const it of added) {
+      if (!BH.render.matchesFilter(it, view.column.opts, settings, exclude, applyTimeline)) continue;
+      const node = BH.render.renderItem(it, cb, settings);
+      if (node) { frag.append(node); visibleAdded++; }
+    }
+    if (!visibleAdded) return;
+
+    view.feed.querySelector('.bh-feed-status')?.remove();
+
+    // Anchor after only the pinned tweets that are actually rendered in the DOM.
+    let renderedPinned = 0;
+    for (let i = 0; i < insertAt; i++) {
+      if (BH.render.matchesFilter(view.items[i], view.column.opts, settings, exclude, applyTimeline)) renderedPinned++;
+    }
+    let anchor = view.newBar;
+    for (let i = 0; i < renderedPinned; i++) {
+      if (anchor.nextElementSibling?.classList.contains('bh-tweet')) anchor = anchor.nextElementSibling;
+    }
+    anchor.after(frag);
+    if (view.selectedIdx >= renderedPinned) view.selectedIdx += visibleAdded;
+
+    const children = view.feed.children;
+    let trimmed = false;
+    while (children.length > MAX_DOM_AT_TOP + 1) {
+      children[children.length - 1].remove();
+      trimmed = true;
+    }
+    if (trimmed) {
+      for (let el = view.feed.lastElementChild; el && el !== view.newBar; el = el.previousElementSibling) {
+        const lastId = el.dataset?.id;
+        if (!lastId) continue;
+        const idx = view.items.findIndex((it) => it.id === lastId);
+        if (idx >= 0) { view.renderedIndex = idx + 1; break; }
+      }
+    }
+    view.renderLimit = Math.min(MAX_DOM_AT_TOP, Math.max(INITIAL_RENDER, children.length - 1));
+  }
+
   function flushPending(view, scrollToTop = false) {
     if (!view.pendingItems.length) return;
     const added = view.pendingItems.splice(0);
-    const pinIdx = view.items.findIndex((it) => !it.pinned);
-    view.items.splice(pinIdx < 0 ? 0 : pinIdx, 0, ...added);
-    if (view.atTop && view.items.length > MAX_COLUMN_ITEMS) {
+    updateNewBar(view);
+    if (!scrollToTop && view.atTop && view.feed) {
+      setState(view, { atTop: true, waiting: false });
+      prependItemsAtTop(view, added);
+      return;
+    }
+    const insertAt = findInsertIndex(view.items);
+    view.items.splice(insertAt, 0, ...added);
+    if ((scrollToTop || view.atTop) && view.items.length > MAX_COLUMN_ITEMS) {
       view.items.length = MAX_COLUMN_ITEMS;
     }
-    updateNewBar(view);
     setState(view, { atTop: scrollToTop ? true : view.atTop, waiting: false });
     renderNativeItems(view, { preserveScroll: !scrollToTop });
     if (scrollToTop && view.feed) {
@@ -350,19 +449,21 @@ BH.startDeck = async () => {
   }
 
   async function loadNative(view, { isRefresh = false } = {}) {
-    if (view.fetching) return;
+    if (view.fetching && !isRefresh) return;
     if (!BH.signedIn() && !['user', 'trending'].includes(view.column.type)) {
       const feed = ensureFeed(view);
       feed.replaceChildren(view.newBar, el('div', { class: 'bh-feed-status' }, el('p', {}, 'Sign in to X to load this column.')));
       view.root.classList.add('is-loaded');
       return;
     }
+    const gen = ++view.reqGen;
     view.fetching = true;
+    view.loadingMore = false;
     view.mode = 'native';
     if (!view.loadedOnce) view.spinner.classList.add('is-active');
     try {
       const { items, topCursor, bottomCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts);
-      if (!views.has(view.column.id)) return;
+      if (!views.has(view.column.id) || view.reqGen !== gen) return;
       view.items = [];
       view.seenIds.clear();
       view.pendingItems = [];
@@ -386,7 +487,7 @@ BH.startDeck = async () => {
       // Auto-resolve list title if added via raw list URL without a name.
       if (view.column.type === 'list' && !view.column.opts.name) {
         BH.api.fetchListInfo(view.column.opts.listId).then((info) => {
-          if (!info?.name || !views.has(view.column.id)) return;
+          if (!info?.name || !views.has(view.column.id) || view.reqGen !== gen) return;
           view.column.opts.name = info.name;
           paintTitle(view);
           renderNav();
@@ -394,6 +495,7 @@ BH.startDeck = async () => {
         }).catch(() => {});
       }
     } catch (err) {
+      if (!views.has(view.column.id) || view.reqGen !== gen) return;
       if (err?.rateLimited) {
         limitedUntil.set(view.column.type, Date.now() + LIMITED_FOR);
         if (!view.loadedOnce) {
@@ -413,20 +515,23 @@ BH.startDeck = async () => {
         loadIframe(view);
       }
     } finally {
-      view.fetching = false;
-      view.spinner.classList.remove('is-active');
+      if (view.reqGen === gen) {
+        view.fetching = false;
+        if (view.mode === 'native') view.spinner.classList.remove('is-active');
+      }
     }
   }
 
   async function loadMoreNative(view) {
     if (!view.bottomCursor || view.loadingMore || view.fetching) return;
+    const gen = view.reqGen;
     view.loadingMore = true;
     const footer = el('div', { class: 'bh-feed-more' }, 'Loading…');
     view.feed?.append(footer);
     try {
       const { items, bottomCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts, view.bottomCursor);
       footer.remove();
-      if (!views.has(view.column.id)) return;
+      if (!views.has(view.column.id) || view.reqGen !== gen) return;
       view.bottomCursor = bottomCursor && bottomCursor !== view.bottomCursor ? bottomCursor : '';
       const cb = makeRenderCallbacks(view);
       const exclude = BH.render.parseExclude(view.column.opts);
@@ -448,9 +553,11 @@ BH.startDeck = async () => {
       }
     } catch (err) {
       footer.remove();
-      if (err?.rateLimited) limitedUntil.set(view.column.type, Date.now() + LIMITED_FOR);
+      if (views.has(view.column.id) && view.reqGen === gen && err?.rateLimited) {
+        limitedUntil.set(view.column.type, Date.now() + LIMITED_FOR);
+      }
     } finally {
-      view.loadingMore = false;
+      if (view.reqGen === gen) view.loadingMore = false;
     }
   }
 
@@ -468,12 +575,13 @@ BH.startDeck = async () => {
       view.lookAt = Date.now() + 2500;
       return;
     }
+    const gen = view.reqGen;
+    const chronological = usesTopCursor(view.column);
+    const cursor = chronological ? view.topCursor : '';
     view.fetching = true;
     try {
-      const chronological = usesTopCursor(view.column);
-      const cursor = chronological ? view.topCursor : '';
       const { items, topCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts, cursor);
-      if (!views.has(view.column.id)) return;
+      if (!views.has(view.column.id) || view.reqGen !== gen) return;
       view.touched = Date.now();
       if (topCursor) view.topCursor = topCursor;
 
@@ -490,12 +598,31 @@ BH.startDeck = async () => {
         return;
       }
 
+      const isNotif = view.column.type === 'notifications' || view.column.type === 'mentions';
+      const newestNotifTs = isNotif
+        ? (view.items.find((x) => !x.pinned && x.timestamp > 0)?.timestamp || 0)
+        : 0;
       const fresh = [];
+      let sawExisting = false;
       for (const it of items) {
         if (!it.id || it.pinned) continue;
+        if (it.isPromoted) {
+          if (!view.seenIds.has(it.id)) {
+            rememberSeen(view, it.id);
+            fresh.push(it);
+          }
+          continue;
+        }
         if (view.seenIds.has(it.id)) {
-          // Stop at the first already-seen item so older shifted tail items never jump to top.
-          if (chronological) break;
+          sawExisting = true;
+          // Only stop at a regular, standalone already-seen tweet so repeat ads, retweets of
+          // already-seen posts, conversation ancestors, and aggregated notifications never drop
+          // newer items below them.
+          const canBreak = chronological && !isNotif && !it.retweetedBy && !it.threadLink;
+          if (canBreak) break;
+          continue;
+        }
+        if (isNotif && sawExisting && it.timestamp > 0 && newestNotifTs > 0 && it.timestamp < newestNotifTs) {
           continue;
         }
         rememberSeen(view, it.id);
@@ -508,41 +635,20 @@ BH.startDeck = async () => {
       const visibleFresh = fresh.filter((it) => BH.render.matchesFilter(it, view.column.opts, settings, exclude, applyTimeline));
 
       const hasAudioPlaying = view.feed && [...view.feed.querySelectorAll('video')].some((v) => !v.paused && !v.muted);
-      if (settings.stream && view.atTop && !hasAudioPlaying && performance.now() - view.lastTouch >= 3000) {
-        const pinIdx = view.items.findIndex((it) => !it.pinned);
-        const insertAt = pinIdx < 0 ? 0 : pinIdx;
-        view.items.splice(insertAt, 0, ...fresh);
-        if (view.items.length > MAX_COLUMN_ITEMS) view.items.length = MAX_COLUMN_ITEMS;
-        if (visibleFresh.length && view.feed) {
-          const cb = makeRenderCallbacks(view);
-          const frag = document.createDocumentFragment();
-          for (const it of visibleFresh) {
-            const node = BH.render.renderItem(it, cb, settings);
-            if (node) frag.append(node);
-          }
-          // Insert after any pinned tweets so pinned tweets stay pinned at the top.
-          let anchor = view.newBar;
-          for (let i = 0; i < insertAt; i++) {
-            if (anchor.nextElementSibling?.classList.contains('bh-tweet')) anchor = anchor.nextElementSibling;
-          }
-          anchor.after(frag);
-          view.renderedIndex = Math.min(view.items.length, view.renderedIndex + fresh.length);
-          const children = view.feed.children;
-          while (children.length > MAX_DOM_AT_TOP + 1) {
-            children[children.length - 1].remove();
-            if (view.renderedIndex > MAX_DOM_AT_TOP) view.renderedIndex--;
-          }
-          view.renderLimit = Math.min(MAX_DOM_AT_TOP, Math.max(INITIAL_RENDER, children.length - 1));
-        }
+      if (settings.stream && view.atTop && !hasAudioPlaying && performance.now() - view.lastTouch >= 3000 && String(getSelection()) === '') {
+        prependItemsAtTop(view, fresh);
       } else if (visibleFresh.length) {
         view.pendingItems.unshift(...fresh);
+        if (view.pendingItems.length > MAX_PENDING_ITEMS) view.pendingItems.length = MAX_PENDING_ITEMS;
         updateNewBar(view);
-        setState(view, { atTop: view.atTop, waiting: true });
+        setState(view, { atTop: view.atTop, waiting: countVisiblePending(view) > 0 });
       }
     } catch (err) {
+      if (!views.has(view.column.id) || view.reqGen !== gen) return;
       if (err?.rateLimited) limitedUntil.set(view.column.type, Date.now() + LIMITED_FOR);
+      else if (cursor) view.topCursor = '';
     } finally {
-      view.fetching = false;
+      if (view.reqGen === gen) view.fetching = false;
     }
   }
 
@@ -617,8 +723,11 @@ BH.startDeck = async () => {
       view.root.classList.toggle('is-on-screen', entry.isIntersecting);
       if (entry.isIntersecting) {
         loadSoon(view);
-        if (view.mode === 'native' && view.loadedOnce && settings.stream && Date.now() >= view.lookAt) {
-          view.lookAt = Date.now() + lookEvery(view.column.type);
+        const now = Date.now();
+        if (view.mode === 'native' && view.loadedOnce && !view.fetching && !view.panels.length
+          && !document.hidden && settings.stream
+          && now >= view.lookAt && now >= (limitedUntil.get(view.column.type) || 0)) {
+          view.lookAt = now + lookEvery(view.column.type);
           lookNative(view);
         }
       }
@@ -722,7 +831,7 @@ BH.startDeck = async () => {
     let best = null;
     for (const v of views.values()) {
       if (v.column.type === 'messages' || v.panels.length) continue;
-      if (v.mode === 'native' && v.pendingItems.length && v.atTop && performance.now() - v.lastTouch >= 3000) {
+      if (v.mode === 'native' && v.pendingItems.length && v.atTop && performance.now() - v.lastTouch >= 3000 && String(getSelection()) === '') {
         const hasAudio = v.feed && [...v.feed.querySelectorAll('video')].some((m) => !m.paused && !m.muted);
         if (!hasAudio) flushPending(v, false);
       }
@@ -784,6 +893,7 @@ BH.startDeck = async () => {
       const view = views.get(column.id) || createColumn(column);
       view.column = column;
       view.root.dataset.bhMedia = column.opts.media || 'medium';
+      paintTitle(view);
       const at = columnsRow.children[index];
       if (at === view.root) return;
       if (view.root.isConnected && columnsRow.moveBefore) columnsRow.moveBefore(view.root, at || null);
@@ -854,6 +964,8 @@ BH.startDeck = async () => {
       view.root.dataset.bhMedia = opts.media || 'medium';
       if (reload) load(view);
       else if (view.mode === 'native' && ['noRetweets', 'mediaOnly', 'exclude'].includes(key)) {
+        updateNewBar(view);
+        setState(view, { atTop: view.atTop, waiting: countVisiblePending(view) > 0 });
         renderNativeItems(view, { preserveScroll: true });
       } else if (view.frame) {
         syncFramesConfig(view);
@@ -1028,16 +1140,24 @@ BH.startDeck = async () => {
       body);
 
     const mountIframe = () => {
+      if (!view.panels.includes(panel)) return;
+      panel.root.classList.remove('is-loaded');
+      spinner.classList.add('is-active');
       panel.feed?.remove();
       panel.feed = null;
       panel.frame = makeFrame({ role: 'detail', type: 'detail' }, path, about.title, (message) => {
-        if (message.type === 'ready') panel.root.classList.add('is-loaded');
-        else handleFrameRequest(view, message);
+        if (message.type === 'ready') {
+          panel.root.classList.add('is-loaded');
+          spinner.classList.remove('is-active');
+        } else {
+          handleFrameRequest(view, message);
+        }
       });
       body.append(panel.frame);
       trackFrameWindow(panel.frame);
+      setFrameVisible(panel.frame, view.onScreen && !document.hidden && view.panels.at(-1) === panel);
       const info = frames.get(panel.frame);
-      if (info) info.timer = setTimeout(() => panel.root.classList.add('is-loaded'), REVEAL_ANYWAY_AFTER);
+      if (info) info.timer = setTimeout(() => { panel.root.classList.add('is-loaded'); spinner.classList.remove('is-active'); }, REVEAL_ANYWAY_AFTER);
     };
     panel.mountIframe = mountIframe;
 
@@ -1060,6 +1180,7 @@ BH.startDeck = async () => {
       try {
         if (target.kind === 'tweet') {
           const { items, bottomCursor } = await BH.api.fetchTweetDetail(target.tweetId);
+          if (!view.panels.includes(panel)) return;
           panel.items = items;
           panel.bottomCursor = bottomCursor;
           const frag = document.createDocumentFragment();
@@ -1075,6 +1196,7 @@ BH.startDeck = async () => {
             BH.api.fetchUserProfile(target.handle).catch(() => null),
             BH.api.fetchColumn('user', { handle: target.handle, replies: target.replies }),
           ]);
+          if (!view.panels.includes(panel)) return;
           panel.items = tl.items;
           panel.bottomCursor = tl.bottomCursor;
           const frag = document.createDocumentFragment();
@@ -1087,6 +1209,7 @@ BH.startDeck = async () => {
           feed.replaceChildren(frag);
         } else if (target.kind === 'search') {
           const tl = await BH.api.fetchColumn('search', { query: target.query, top: target.top });
+          if (!view.panels.includes(panel)) return;
           panel.items = tl.items;
           panel.bottomCursor = tl.bottomCursor;
           const frag = document.createDocumentFragment();
@@ -1102,6 +1225,7 @@ BH.startDeck = async () => {
             BH.api.fetchListInfo(target.listId).catch(() => null),
             BH.api.fetchColumn('list', { listId: target.listId }),
           ]);
+          if (!view.panels.includes(panel)) return;
           if (info?.name) {
             titleSpan.textContent = info.name;
             if (about.column) about.column.opts.name = info.name;
@@ -1119,6 +1243,7 @@ BH.startDeck = async () => {
         panel.root.classList.add('is-loaded');
         spinner.classList.remove('is-active');
       } catch (err) {
+        if (!view.panels.includes(panel)) return;
         console.warn('Native detail panel fell back to iframe:', err);
         mountIframe();
       }
@@ -1209,7 +1334,19 @@ BH.startDeck = async () => {
 
   // --------------------------------------------------------- compose drawer
 
-  const compose = { frame: null, key: '', dropTimer: 0 };
+  const compose = { frame: null, key: '', ready: false, dropTimer: 0 };
+
+  function scheduleComposeDrop(frame) {
+    clearTimeout(compose.dropTimer);
+    compose.dropTimer = setTimeout(() => {
+      if (frame === compose.frame && !app.classList.contains('is-composing')) {
+        dropFrame(frame);
+        compose.frame = null;
+        compose.key = '';
+        compose.ready = false;
+      }
+    }, COMPOSE_IDLE_DROP);
+  }
 
   function openCompose(replyTo = '', quoteUrl = '') {
     clearTimeout(compose.dropTimer);
@@ -1223,23 +1360,24 @@ BH.startDeck = async () => {
     if (!compose.frame || compose.key !== key) {
       dropFrame(compose.frame);
       compose.key = key;
+      compose.ready = false;
       const tw = settings.twitterWords;
       drawerTitle.textContent = replyTo ? 'Reply' : quoteUrl ? BH.render.word('quote', tw) : `New ${BH.render.word('tweet', tw)}`;
       let opened = false;
       compose.frame = makeFrame({ role: 'compose', type: 'compose' }, path, 'Write a Tweet',
         (message, frame) => {
-          if (message.type === 'ready') drawer.classList.add('is-loaded');
-          else if (message.type === 'draft-state' && frame === compose.frame && !app.classList.contains('is-composing')) {
-            if (!message.drafting) {
-              clearTimeout(compose.dropTimer);
-              compose.dropTimer = setTimeout(() => {
-                if (frame === compose.frame && !app.classList.contains('is-composing')) {
-                  dropFrame(frame);
-                  compose.frame = null;
-                  compose.key = '';
-                }
-              }, COMPOSE_IDLE_DROP);
+          if (message.type === 'ready') {
+            drawer.classList.add('is-loaded');
+            drawerSpinner.classList.remove('is-active');
+            if (frame === compose.frame) {
+              compose.ready = true;
+              if (!app.classList.contains('is-composing')) {
+                setFrameVisible(frame, false);
+                tell(frame, 'check-draft');
+              }
             }
+          } else if (message.type === 'draft-state' && frame === compose.frame && !app.classList.contains('is-composing')) {
+            if (!message.drafting) scheduleComposeDrop(frame);
           } else if (message.type === 'path') {
             const writing = /^\/(?:compose|intent)\//.test(message.path);
             opened ||= writing;
@@ -1253,7 +1391,7 @@ BH.startDeck = async () => {
       drawerBody.append(compose.frame);
       trackFrameWindow(compose.frame);
       const info = frames.get(compose.frame);
-      if (info) info.timer = setTimeout(() => drawer.classList.add('is-loaded'), REVEAL_ANYWAY_AFTER);
+      if (info) info.timer = setTimeout(() => { drawer.classList.add('is-loaded'); drawerSpinner.classList.remove('is-active'); }, REVEAL_ANYWAY_AFTER);
     } else {
       setFrameVisible(compose.frame, true);
     }
@@ -1275,10 +1413,12 @@ BH.startDeck = async () => {
       dropFrame(compose.frame);
       compose.frame = null;
       compose.key = '';
+      compose.ready = false;
       return;
     }
     setFrameVisible(compose.frame, false);
-    tell(compose.frame, 'check-draft');
+    if (compose.ready) tell(compose.frame, 'check-draft');
+    else scheduleComposeDrop(compose.frame);
   }
 
   // ---------------------------------------------------------------- dialogs
@@ -1324,6 +1464,7 @@ BH.startDeck = async () => {
             el('span', { class: 'bh-list-sub' }, [l.members, l.ownerHandle && `@${l.ownerHandle}`, l.isPrivate && 'Private'].filter(Boolean).join(' · '))))));
       box.replaceChildren(feed);
     } catch {
+      if (!box.isConnected) return;
       showListsIframe(box, onpick);
     }
   }
@@ -1440,6 +1581,7 @@ BH.startDeck = async () => {
         for (const view of views.values()) {
           if (view.mode === 'native' && view.loadedOnce) {
             updateNewBar(view);
+            setState(view, { atTop: view.atTop, waiting: countVisiblePending(view) > 0 });
             renderNativeItems(view, { preserveScroll: true });
           }
         }
@@ -1498,7 +1640,10 @@ BH.startDeck = async () => {
     container.selectedIdx = clamped;
     const node = nodes[clamped];
     node.classList.add('is-selected');
-    if (scroll) node.scrollIntoView({ behavior: calm() ? 'instant' : 'smooth', block: 'nearest' });
+    if (scroll) {
+      node.focus({ preventScroll: true });
+      node.scrollIntoView({ behavior: calm() ? 'instant' : 'smooth', block: 'nearest' });
+    }
     return node;
   }
 
@@ -1635,14 +1780,34 @@ BH.startDeck = async () => {
       syncFramesConfig();
       if (prev.hideAds !== settings.hideAds || prev.twitterWords !== settings.twitterWords) {
         for (const view of views.values()) {
-          if (view.mode === 'native' && view.loadedOnce) renderNativeItems(view, { preserveScroll: true });
+          if (view.mode === 'native' && view.loadedOnce) {
+            updateNewBar(view);
+            setState(view, { atTop: view.atTop, waiting: countVisiblePending(view) > 0 });
+            renderNativeItems(view, { preserveScroll: true });
+          }
         }
       }
     }
     if (Array.isArray(changes.columns?.newValue)) {
+      const prevOpts = new Map(columns.map((c) => [c.id, c.opts || {}]));
       columns = nextColumns;
       render();
       syncFramesConfig();
+      const RELOAD_KEYS = ['timeline', 'order', 'handle', 'replies', 'query', 'top', 'listId'];
+      const FILTER_KEYS = ['noRetweets', 'mediaOnly', 'exclude'];
+      for (const col of columns) {
+        const view = views.get(col.id);
+        const oldOpts = prevOpts.get(col.id);
+        if (!view || !oldOpts || view.mode !== 'native' || !view.loadedOnce) continue;
+        const nextOpts = col.opts || {};
+        if (RELOAD_KEYS.some((k) => oldOpts[k] !== nextOpts[k])) {
+          load(view);
+        } else if (FILTER_KEYS.some((k) => oldOpts[k] !== nextOpts[k])) {
+          updateNewBar(view);
+          setState(view, { atTop: view.atTop, waiting: countVisiblePending(view) > 0 });
+          renderNativeItems(view, { preserveScroll: true });
+        }
+      }
     }
   });
 

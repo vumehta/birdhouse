@@ -118,21 +118,31 @@
         const base = entryUrl.slice(0, entryUrl.lastIndexOf('/') + 1);
         const entryText = await fetch(entryUrl).then((r) => r.text());
 
-        const startupName = entryText.match(/assets\/startup-[a-f0-9]+\.js/)?.[0];
-        const dynName = entryText.match(/assets\/startup-dynamic-[a-f0-9]+\.js/)?.[0];
+        const startupName = entryText.match(/assets\/startup-[A-Za-z0-9_-]+\.js/)?.[0];
+        const dynName = entryText.match(/assets\/startup-dynamic-[A-Za-z0-9_-]+\.js/)?.[0];
         const foundOps = { ...registry.ops };
         let bearer = registry.bearer;
 
         const rx = /params:\{id:[`"']([A-Za-z0-9_-]{18,35})[`"'],metadata:\{[^}]*\},name:[`"']([A-Za-z0-9_]+)[`"'],operationKind:[`"'](query|mutation)[`"']/g;
+        const extractPvKeys = (txt, idx) => {
+          const after = txt.slice(idx, idx + 4000);
+          const start = after.indexOf('providedVariables:{');
+          if (start < 0) return [];
+          let depth = 0;
+          let end = start + 'providedVariables:'.length;
+          for (let i = end; i < after.length; i++) {
+            const ch = after[i];
+            if (ch === '{') depth++;
+            else if (ch === '}' && --depth === 0) { end = i + 1; break; }
+          }
+          return [...after.slice(start, end).matchAll(/(__relay_internal__pv__[a-zA-Z0-9_]+)/g)].map((k) => k[1]);
+        };
         const scanText = (txt) => {
           const b = txt.match(/Bearer\s+[A-Za-z0-9%_-]{40,}/);
           if (b) bearer = b[0];
           for (const m of txt.matchAll(rx)) {
             if (!TARGET_OPS.has(m[2])) continue;
-            const after = txt.slice(m.index, m.index + 2400);
-            const pv = after.match(/providedVariables:\{([^}]*)\}/);
-            const pvKeys = pv ? [...pv[1].matchAll(/(__relay_internal__pv__[a-zA-Z0-9_]+)/g)].map((k) => k[1]) : [];
-            foundOps[m[2]] = { id: m[1], kind: m[3], pvKeys };
+            foundOps[m[2]] = { id: m[1], kind: m[3], pvKeys: extractPvKeys(txt, m.index) };
           }
         };
 
@@ -149,12 +159,12 @@
         for (const m of dynText.matchAll(/j\([`"']([^`"']+)[`"']\)/g)) {
           if (/^\/(?:home|search|notifications|explore|i\/bookmarks|i\/history\/likes|i\/lists\/\$listId|\$username\/_profile\/?$|\$username\/_profile\/with_replies|\$username\/status\/\$id|\$username\/lists)/.test(m[1])) {
             const ctx = dynText.slice(Math.max(0, m.index - 450), m.index + 350);
-            for (const c of ctx.matchAll(/import\([`"']\.\/([a-z0-9_-]+\.js)[`"']\)/g)) chunks.add('assets/' + c[1]);
+            for (const c of ctx.matchAll(/import\([`"']\.\/([A-Za-z0-9_.-]+\.js)[`"']\)/g)) chunks.add('assets/' + c[1]);
           }
         }
         // Also scan top-level imports of entry-client and startup (mutations live in shared chunks).
         for (const txt of [entryText, startupText]) {
-          for (const c of txt.matchAll(/(?:from|import\()[`"']\.\/(?:assets\/)?([a-z0-9_-]+\.js)[`"']/g)) chunks.add('assets/' + c[1]);
+          for (const c of txt.matchAll(/(?:from|import\()[`"']\.\/(?:assets\/)?([A-Za-z0-9_.-]+\.js)[`"']/g)) chunks.add('assets/' + c[1]);
         }
 
         const visited = new Set();
@@ -168,14 +178,11 @@
             const txt = await r.text();
             for (const m of txt.matchAll(rx)) {
               if (!TARGET_OPS.has(m[2])) continue;
-              const after = txt.slice(m.index, m.index + 2400);
-              const pv = after.match(/providedVariables:\{([^}]*)\}/);
-              const pvKeys = pv ? [...pv[1].matchAll(/(__relay_internal__pv__[a-zA-Z0-9_]+)/g)].map((k) => k[1]) : [];
-              foundOps[m[2]] = { id: m[1], kind: m[3], pvKeys };
+              foundOps[m[2]] = { id: m[1], kind: m[3], pvKeys: extractPvKeys(txt, m.index) };
               foundFresh.add(m[2]);
             }
             if (depth < 2) {
-              const subs = [...txt.matchAll(/(?:from|import\()[`"']\.\/([a-z0-9_-]+\.js)[`"']/g)].map((x) => 'assets/' + x[1]);
+              const subs = [...txt.matchAll(/(?:from|import\()[`"']\.\/([A-Za-z0-9_.-]+\.js)[`"']/g)].map((x) => 'assets/' + x[1]);
               await Promise.all([...new Set(subs)].slice(0, 12).map((sf) => scanChunk(sf, depth + 1)));
             }
           } catch { /* ignore chunk fetch failure */ }
@@ -236,7 +243,7 @@
       await rediscover(true);
       return gql(opName, variables, { method, retry: false });
     }
-    if (!res.ok || (!json?.data && json?.errors?.length)) {
+    if (!res.ok || !json || (!json.data && json.errors?.length)) {
       const err = new Error(json?.errors?.[0]?.message || `HTTP ${res.status}`);
       err.status = res.status;
       throw err;
@@ -524,14 +531,15 @@
   }
 
   function normalizeTrend(ic, entryId) {
-    const isPromoted = Boolean(ic.promotedMetadata);
+    const promo = ic.promotedMetadata || ic.promoted_metadata;
+    const isPromoted = Boolean(promo || /^promoted/i.test(entryId || ''));
     if (ic.__typename === 'TimelineEventSummary') {
       return {
         kind: 'trend',
         id: entryId,
         isPromoted,
         name: ic.title || '',
-        domain: ic.promotedMetadata?.promoted_trend_description || ic.category || 'Event',
+        domain: promo?.promoted_trend_description || ic.category || 'Event',
         meta: '',
         thumbnail: ic.media?.media_entity?.tweet_results?.result?.media_entities2?.[0]?.media_url_https || '',
         path: parseTrendQuery(ic.url, ic.title),
@@ -570,15 +578,18 @@
       if (!ic) return;
       const t = ic.__typename;
       if (t === 'TimelineTweet' || ic.tweet_results) {
-        const isPromoted = Boolean(ic.promotedMetadata || entryId?.startsWith('promoted-'));
-        const sc = ic.socialContext?.text || '';
+        const promo = ic.promotedMetadata || ic.promoted_metadata;
+        const isPromoted = Boolean(promo || entryId?.startsWith('promoted-'));
+        const scObj = ic.socialContext || ic.social_context;
+        const sc = scObj?.text || '';
         const tw = normalizeTweet(ic.tweet_results?.result || ic.tweet_results, {
           isPromoted,
-          pinned: extra.pinned || ic.socialContext?.contextType === 'Pin',
+          pinned: extra.pinned || scObj?.contextType === 'Pin' || scObj?.context_type === 'Pin',
           socialContext: sc,
           isFocal: Boolean(focalTweetId && (ic.tweet_results?.result?.rest_id === focalTweetId || ic.tweet_results?.result?.tweet?.rest_id === focalTweetId)),
         });
         if (tw) {
+          tw.entryId = entryId || '';
           if (extra.threadLink) tw.threadLink = extra.threadLink;
           items.push(tw);
         }
@@ -595,6 +606,18 @@
     for (const inst of timeline.instructions) {
       if (inst.__typename === 'TimelinePinEntry' && inst.entry?.content?.itemContent) {
         pushItemContent(inst.entry.content.itemContent, inst.entry.entry_id || inst.entry.entryId, { pinned: true });
+        continue;
+      }
+      if (inst.__typename === 'TimelineAddToModule' && Array.isArray(inst.moduleItems)) {
+        const modId = inst.moduleEntryId || inst.module_entry_id || '';
+        const isThread = /conversation|thread/i.test(modId);
+        const valid = inst.moduleItems.filter((it) => it.item?.itemContent?.__typename !== 'TimelineTimelineCursor');
+        valid.forEach((it, idx) => {
+          const link = isThread && valid.length > 1
+            ? (idx === 0 ? 'below' : idx === valid.length - 1 ? 'above' : 'both')
+            : null;
+          pushItemContent(it.item?.itemContent, it.entry_id || it.entryId || `${modId}-${idx}`, { threadLink: link });
+        });
         continue;
       }
       const entries = inst.entries || (inst.entry ? [inst.entry] : []);
@@ -614,7 +637,7 @@
         if (c.__typename === 'TimelineTimelineModule' && Array.isArray(c.items)) {
           // Skip "Who to follow" / suggested user modules inside timelines.
           if (/who-to-follow|who_to_follow|suggest_who_to_follow|list-to-follow/i.test(eid)) continue;
-          const isThread = /conversation|thread/i.test(eid) || c.display_type === 'VerticalConversation';
+          const isThread = /conversation|thread/i.test(eid) || c.display_type === 'VerticalConversation' || c.displayType === 'VerticalConversation';
           if (c.header?.text && !isThread) {
             items.push({ kind: 'heading', id: `hdr-${eid}`, text: c.header.text });
           }
@@ -728,17 +751,19 @@
     const data = await gql('listsManagementQuery', { count: 100 });
     const timeline = findTimeline(data);
     const lists = [];
+    const seen = new Set();
     if (!timeline) return lists;
     for (const inst of timeline.instructions) {
       for (const entry of inst.entries || []) {
-        const eid = entry.entry_id || '';
+        const eid = entry.entry_id || entry.entryId || '';
         // Only owned/pinned/subscribed lists; skip X's "Discover new Lists" suggestions.
         if (/list-to-follow|discover|suggested/i.test(eid)) continue;
         const mod = entry.content;
         const rows = mod?.__typename === 'TimelineTimelineModule' ? (mod.items || []) : [{ item: mod }];
         for (const row of rows) {
           const l = row.item?.itemContent?.list;
-          if (!l?.rest_id) continue;
+          if (!l?.rest_id || seen.has(l.rest_id)) continue;
+          seen.add(l.rest_id);
           const owner = normalizeUser(l.owner_results);
           lists.push({
             listId: l.rest_id,

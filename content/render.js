@@ -90,7 +90,7 @@
   }
 
   // Codepoint-accurate entity linker (Twitter indices count Unicode codepoints).
-  function renderRichText(rawText, entities, displayRange, cb, hideMediaUrl = false) {
+  function renderRichText(rawText, entities, displayRange, cb, hideMediaUrl = false, quoteId = '') {
     const frag = document.createDocumentFragment();
     if (!rawText) return frag;
     const cps = [...rawText];
@@ -138,9 +138,10 @@
       if (sp.type === 'url') {
         const expanded = sp.data.expanded_url || sp.data.url || '';
         const display = sp.data.display_url || expanded;
+        const internal = BH.internalPath(expanded);
         // Skip trailing self-quote / media permalink when rendered separately.
         if (hideMediaUrl && /\/(?:photo|video)\/\d+/.test(expanded) && e >= endIdx - 1) continue;
-        const internal = BH.internalPath(expanded);
+        if (quoteId && internal && internal.split('?')[0].endsWith(`/status/${quoteId}`) && e >= endIdx - 1) continue;
         if (internal) {
           frag.append(h('a', {
             class: 'bh-t-link', href: internal,
@@ -257,6 +258,29 @@
     return h('div', { class: 'bh-attachments' }, grid);
   }
 
+  const MIDDLE_CLICK_SKIP = 'a[href], button, input, textarea, select, video, audio, [contenteditable]';
+  function middleClickHandlers(getTarget) {
+    const ignored = (e) => {
+      if (e.button !== 1) return true;
+      const el = e.target?.closest ? e.target : e.target?.parentElement;
+      return Boolean(el?.closest?.(MIDDLE_CLICK_SKIP));
+    };
+    return {
+      onmousedown: (e) => {
+        if (ignored(e) || !getTarget()) return;
+        e.preventDefault();
+        e.stopPropagation();
+      },
+      onauxclick: (e) => {
+        const target = !ignored(e) && getTarget();
+        if (!target) return;
+        e.preventDefault();
+        e.stopPropagation();
+        BH.openInNewTab(target, e.shiftKey);
+      },
+    };
+  }
+
   function renderQuote(quote, cb, settings) {
     if (!quote) return null;
     const author = quote.author;
@@ -267,6 +291,7 @@
       tabIndex: 0,
       onclick: (e) => { e.stopPropagation(); if (!String(getSelection())) cb.openPath(quote.path); },
       onkeydown: (e) => { if (e.key === 'Enter') { e.stopPropagation(); cb.openPath(quote.path); } },
+      ...middleClickHandlers(() => quote.path),
     },
       h('div', { class: 'bh-quote-head' },
         h('img', {
@@ -354,16 +379,18 @@
   }
 
   // Lightweight shared floating popover (only 1 open at a time in the whole deck).
+  // Bound lazily per open menu so listeners are attached after deck.js calls document.open().
   let activeMenu = null;
+  let menuAbort = null;
   function closeMenu() {
+    if (menuAbort) {
+      menuAbort.abort();
+      menuAbort = null;
+    }
     if (!activeMenu) return;
     activeMenu.remove();
     activeMenu = null;
   }
-  document.addEventListener('pointerdown', (e) => {
-    if (activeMenu && !activeMenu.contains(e.target)) closeMenu();
-  }, true);
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && activeMenu) { e.stopPropagation(); closeMenu(); } }, true);
 
   function openMenu(anchor, items) {
     closeMenu();
@@ -383,6 +410,18 @@
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
     activeMenu = menu;
+    menuAbort = new AbortController();
+    const { signal } = menuAbort;
+    document.addEventListener('pointerdown', (e) => {
+      if (activeMenu && !activeMenu.contains(e.target)) closeMenu();
+    }, { capture: true, signal });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && activeMenu) { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+    }, { capture: true, signal });
+    document.addEventListener('scroll', (e) => {
+      if (activeMenu && !activeMenu.contains(e.target)) closeMenu();
+    }, { capture: true, passive: true, signal });
+    window.addEventListener('resize', closeMenu, { signal });
   }
 
   // Optimistic Like / Retweet helpers (also callable by keyboard L / T).
@@ -453,14 +492,15 @@
       contextEl = h('div', { class: 'bh-social' }, h('span', {}, tweet.socialContext));
     }
 
+    const quoteId = tweet.quote?.id || '';
     const bodyTextEl = h('div', { class: 'bh-tweet-text' },
-      renderRichText(tweet.text, tweet.entities, tweet.displayRange, cb, tweet.hasMedia || Boolean(tweet.quote)));
+      renderRichText(tweet.text, tweet.entities, tweet.displayRange, cb, tweet.hasMedia, quoteId));
 
     let expandBtn = null;
     if (tweet.noteText) {
       let expanded = isDetail && tweet.isFocal;
       if (expanded) {
-        bodyTextEl.replaceChildren(renderRichText(tweet.noteText, tweet.noteEntities || tweet.entities, null, cb, false));
+        bodyTextEl.replaceChildren(renderRichText(tweet.noteText, tweet.noteEntities || tweet.entities, null, cb, false, quoteId));
       }
       expandBtn = h('button', {
         type: 'button',
@@ -469,10 +509,10 @@
           e.stopPropagation();
           expanded = !expanded;
           if (expanded) {
-            bodyTextEl.replaceChildren(renderRichText(tweet.noteText, tweet.noteEntities || tweet.entities, null, cb, false));
+            bodyTextEl.replaceChildren(renderRichText(tweet.noteText, tweet.noteEntities || tweet.entities, null, cb, false, quoteId));
             expandBtn.textContent = 'Show less';
           } else {
-            bodyTextEl.replaceChildren(renderRichText(tweet.text, tweet.entities, tweet.displayRange, cb, tweet.hasMedia || Boolean(tweet.quote)));
+            bodyTextEl.replaceChildren(renderRichText(tweet.text, tweet.entities, tweet.displayRange, cb, tweet.hasMedia, quoteId));
             expandBtn.textContent = 'Show more';
           }
         },
@@ -489,6 +529,7 @@
         if (String(getSelection())) return;
         if (!tweet.isFocal) cb.openPath(tweet.path);
       },
+      ...middleClickHandlers(() => tweet.path),
     });
     row._tweet = tweet;
 
@@ -589,8 +630,12 @@
               label: word('deleteTweet', tw),
               danger: true,
               action: async () => {
-                try { await BH.api.deleteTweet(tweet.id); row.remove(); cb.notify?.(`${word('tweet', tw)} deleted.`); }
-                catch { cb.notify?.(`Could not delete ${word('tweet', tw)}.`); }
+                try {
+                  await BH.api.deleteTweet(tweet.id);
+                  row.remove();
+                  cb.onDelete?.(tweet.id);
+                  cb.notify?.(`${word('tweet', tw)} deleted.`);
+                } catch { cb.notify?.(`Could not delete ${word('tweet', tw)}.`); }
               },
             },
           ]);
@@ -695,6 +740,7 @@
         if (item.path) cb.openPath(item.path);
         else if (item.externalUrl) open(item.externalUrl, '_blank', 'noopener');
       },
+      ...middleClickHandlers(() => item.path || item.externalUrl),
     },
       h('div', { class: 'bh-tweet-row' },
         h('div', { class: `bh-gutter bh-notif-icon ${icCls}` }, BH.icon(icName)),
@@ -715,6 +761,7 @@
       tabIndex: -1,
       dataset: { id: item.id },
       onclick: () => { if (item.path) cb.openPath(item.path); },
+      ...middleClickHandlers(() => item.path),
     },
       h('div', { class: 'bh-trend-row' },
         h('div', { class: 'bh-trend-body' },
@@ -777,7 +824,7 @@
     if (item.kind === 'tweet') return renderTweet(item, cb, settings, extra);
     if (item.kind === 'notification') return renderNotification(item, cb, settings);
     if (item.kind === 'trend') return renderTrend(item, cb, settings);
-    if (item.kind === 'heading') return h('div', { class: 'bh-section-head' }, item.text);
+    if (item.kind === 'heading') return h('div', { class: 'bh-section-head', dataset: item.id ? { id: item.id } : undefined }, item.text);
     return null;
   }
 
