@@ -63,8 +63,11 @@
     }[key] || key;
   }
 
+  const safeHttpUrl = (url) => (typeof url === 'string' && /^https?:\/\//i.test(url.trim()) ? url.trim() : '');
+
   const h = (tag, props = {}, ...children) => {
     const node = document.createElement(tag);
+    if (tag === 'img') node.referrerPolicy = 'no-referrer';
     for (const [k, v] of Object.entries(props)) {
       if (v === undefined || v === null || v === false) continue;
       if (k === 'class') node.className = v;
@@ -148,10 +151,15 @@
             onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); cb.openPath(internal); },
           }, display));
         } else {
-          frag.append(h('a', {
-            class: 'bh-t-link', href: expanded, target: '_blank', rel: 'noopener noreferrer',
-            onclick: (ev) => ev.stopPropagation(),
-          }, display));
+          const safe = safeHttpUrl(expanded);
+          if (safe) {
+            frag.append(h('a', {
+              class: 'bh-t-link', href: safe, target: '_blank', rel: 'noopener noreferrer',
+              onclick: (ev) => ev.stopPropagation(),
+            }, display));
+          } else {
+            frag.append(document.createTextNode(display));
+          }
         }
       } else if (sp.type === 'mention') {
         const handle = sp.data.screen_name || cps.slice(s, e).join('').replace(/^@/, '');
@@ -332,6 +340,9 @@
     }
     if (card.kind === 'link') {
       const internal = BH.internalPath(card.url);
+      const safeUrl = safeHttpUrl(card.url);
+      const href = internal || safeUrl || tweet.path;
+      const isExternal = !internal && Boolean(safeUrl);
       const img = card.imageUrl && h('img', {
         class: `bh-card-img${card.large ? ' is-large' : ''}`,
         src: BH.mediaUrl(card.imageUrl, 'small'),
@@ -341,12 +352,12 @@
       });
       return h('a', {
         class: `bh-card${card.large ? ' is-large' : ''}`,
-        href: internal || card.url || tweet.path,
-        target: internal ? undefined : '_blank',
-        rel: internal ? undefined : 'noopener noreferrer',
+        href,
+        target: isExternal ? '_blank' : undefined,
+        rel: isExternal ? 'noopener noreferrer' : undefined,
         onclick: (e) => {
           e.stopPropagation();
-          if (internal) { e.preventDefault(); cb.openPath(internal); }
+          if (!isExternal) { e.preventDefault(); cb.openPath(href); }
         },
       },
         img,
@@ -601,7 +612,7 @@
             {
               icon: 'exit',
               label: word('openX', tw),
-              action: () => open(`https://x.com${tweet.path}`, '_blank', 'noopener'),
+              action: () => open(`https://x.com${tweet.path}`, '_blank', 'noopener,noreferrer'),
             },
             {
               icon: 'sliders',
@@ -610,20 +621,9 @@
             },
             !isMine && {
               icon: 'close',
-              label: `Mute @${author.handle}`,
-              action: async () => {
-                try { await BH.api.muteUser(author.id, true); cb.notify?.(`Muted @${author.handle}.`); }
-                catch { cb.notify?.('Could not mute user.'); }
-              },
-            },
-            !isMine && {
-              icon: 'close',
-              label: `Block @${author.handle}`,
+              label: `Mute or block @${author.handle}`,
               danger: true,
-              action: async () => {
-                try { await BH.api.blockUser(author.id); cb.notify?.(`Blocked @${author.handle}.`); }
-                catch { cb.notify?.('Could not block user.'); }
-              },
+              action: () => cb.openInteractive?.(`/${author.handle}`),
             },
             isMine && {
               icon: 'trash',
@@ -737,10 +737,11 @@
       dataset: { id: item.id },
       onclick: () => {
         if (String(getSelection())) return;
+        const ext = safeHttpUrl(item.externalUrl);
         if (item.path) cb.openPath(item.path);
-        else if (item.externalUrl) open(item.externalUrl, '_blank', 'noopener');
+        else if (ext) open(ext, '_blank', 'noopener,noreferrer');
       },
-      ...middleClickHandlers(() => item.path || item.externalUrl),
+      ...middleClickHandlers(() => item.path || safeHttpUrl(item.externalUrl)),
     },
       h('div', { class: 'bh-tweet-row' },
         h('div', { class: `bh-gutter bh-notif-icon ${icCls}` }, BH.icon(icName)),
@@ -780,23 +781,14 @@
   function renderProfileHeader(user, cb) {
     if (!user) return null;
     const isMe = BH.api.viewerId() && user.id === BH.api.viewerId();
+    const safeProfileUrl = safeHttpUrl(user.url);
     const followBtn = !isMe && h('button', {
       type: 'button',
       class: `bh-button bh-follow-btn${user.following ? ' is-quiet' : ''}`,
-      onclick: async (e) => {
+      title: 'Open interactive X view to change follow status',
+      onclick: (e) => {
         e.stopPropagation();
-        const next = !user.following;
-        user.following = next;
-        followBtn.textContent = next ? 'Following' : 'Follow';
-        followBtn.classList.toggle('is-quiet', next);
-        try {
-          await BH.api.follow(user.id, next);
-        } catch {
-          user.following = !next;
-          followBtn.textContent = !next ? 'Following' : 'Follow';
-          followBtn.classList.toggle('is-quiet', !next);
-          cb.notify?.('Could not update follow status.');
-        }
+        cb.openInteractive?.(`/${user.handle}`);
       },
     }, user.following ? 'Following' : 'Follow');
 
@@ -812,9 +804,9 @@
           user.isProtected && h('span', { class: 'bh-lock' }, BH.icon('lock'))),
         h('div', { class: 'bh-profile-handle' }, `@${user.handle}`, user.followedBy && h('span', { class: 'bh-follows-you' }, 'Follows you')),
         user.bio && h('div', { class: 'bh-profile-bio' }, user.bio),
-        (user.location || user.url) && h('div', { class: 'bh-profile-meta' },
+        (user.location || safeProfileUrl) && h('div', { class: 'bh-profile-meta' },
           user.location && h('span', {}, user.location),
-          user.url && h('a', { href: user.url, target: '_blank', rel: 'noopener noreferrer' }, user.urlDisplay || user.url)),
+          safeProfileUrl && h('a', { href: safeProfileUrl, target: '_blank', rel: 'noopener noreferrer' }, user.urlDisplay || safeProfileUrl)),
         h('div', { class: 'bh-profile-counts' },
           h('span', {}, h('strong', {}, BH.formatCount(user.followingCount) || '0'), ' Following'),
           h('span', {}, h('strong', {}, BH.formatCount(user.followers) || '0'), ' Followers'))));

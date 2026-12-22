@@ -75,7 +75,10 @@ BH.startDeck = async () => {
 
   function makeFrame(ctx, path, title, onMessage) {
     const frame = el('iframe', { title, allow: 'autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture; web-share' });
-    frame.name = `bh:${JSON.stringify({ ...ctx, settings })}`;
+    // Keep user settings & muted words out of window.name (readable by X's MAIN-world JS);
+    // frame.js loads settings/opts privately from chrome.storage.local in the isolated world.
+    const safeCtx = { role: ctx.role, type: ctx.type, ...(ctx.id ? { id: ctx.id } : {}) };
+    frame.name = `bh:${JSON.stringify(safeCtx)}`;
     frame.src = path;
     frames.set(frame, { onMessage, timer: 0 });
     return frame;
@@ -675,7 +678,7 @@ BH.startDeck = async () => {
     const base = new URL(path, location.origin).pathname.toLowerCase();
     const { title, sub } = columnTitle(column);
     let firstState = { atTop: true, waiting: false };
-    const next = makeFrame({ role: 'column', id: column.id, type: column.type, opts: column.opts }, path, `${title} ${sub}`.trim(),
+    const next = makeFrame({ role: 'column', id: column.id, type: column.type }, path, `${title} ${sub}`.trim(),
       (message, frame) => {
         if (message.type === 'handle') { setHandle(message.handle); return; }
         if (message.type === 'ready') { if (frame === view.loading) reveal(); return; }
@@ -808,7 +811,8 @@ BH.startDeck = async () => {
   const lookEvery = (type) => {
     let sameKind = 0;
     for (const v of views.values()) if (v.column.type === type) sameKind++;
-    return Math.max(LOOK_EVERY, (SPACING[type] ?? OTHER_SPACING) * Math.max(1, sameKind)) * 1000;
+    const base = Math.max(LOOK_EVERY, (SPACING[type] ?? OTHER_SPACING) * Math.max(1, sameKind)) * 1000;
+    return Math.round(base * (0.8 + Math.random() * 0.4));
   };
 
   let tickTimer = 0;
@@ -1136,7 +1140,7 @@ BH.startDeck = async () => {
       el('header', { class: 'bh-column-head' },
         el('button', { type: 'button', class: 'bh-back', onclick: close }, BH.icon('back'), titleSpan),
         add,
-        el('a', { class: 'bh-head-button', href: path, target: '_blank', rel: 'noopener', title: 'Open in a new tab', 'aria-label': 'Open in a new tab' }, BH.icon('exit'))),
+        el('a', { class: 'bh-head-button', href: path, target: '_blank', rel: 'noopener noreferrer', title: 'Open in a new tab', 'aria-label': 'Open in a new tab' }, BH.icon('exit'))),
       body);
 
     const mountIframe = () => {
@@ -1302,9 +1306,9 @@ BH.startDeck = async () => {
 
   function openPhotos({ images, index, path }, view) {
     let at = index;
-    const img = el('img', { class: 'bh-photo', alt: '' });
+    const img = el('img', { class: 'bh-photo', alt: '', referrerPolicy: 'no-referrer' });
     const count = el('span', { class: 'bh-photo-count' });
-    const original = el('a', { class: 'bh-link', target: '_blank', rel: 'noopener' }, 'View original');
+    const original = el('a', { class: 'bh-link', target: '_blank', rel: 'noopener noreferrer' }, 'View original');
     const show = (next) => {
       at = (next + images.length) % images.length;
       img.src = images[at].src;
@@ -1457,7 +1461,7 @@ BH.startDeck = async () => {
           onclick: () => onpick({ listId: l.listId, name: l.name }),
         },
           l.banner
-            ? el('img', { class: 'bh-list-thumb', src: BH.mediaUrl(l.banner, 'small'), alt: '', loading: 'lazy' })
+            ? el('img', { class: 'bh-list-thumb', src: BH.mediaUrl(l.banner, 'small'), alt: '', loading: 'lazy', referrerPolicy: 'no-referrer' })
             : el('span', { class: 'bh-list-thumb' }, BH.icon('list')),
           el('span', { class: 'bh-list-info' },
             el('span', { class: 'bh-list-name' }, l.name),
@@ -1548,7 +1552,7 @@ BH.startDeck = async () => {
         } catch {
           if (!preview.isConnected) return;
           const reveal = () => { if (frame.isConnected) { frame.classList.remove('is-loading'); spinner.remove(); } };
-          const frame = makeFrame({ role: 'preview', type, opts }, info.path(opts), 'Preview', (m) => { if (m.type === 'ready') reveal(); });
+          const frame = makeFrame({ role: 'preview', type }, info.path(opts), 'Preview', (m) => { if (m.type === 'ready') reveal(); });
           frame.classList.add('is-loading');
           preview.replaceChildren(spinner, frame);
           trackFrameWindow(frame);
@@ -1724,7 +1728,7 @@ BH.startDeck = async () => {
     expandButton,
     navItem('keyboard', 'Shortcuts', openShortcuts, '?'),
     navItem('gear', 'Settings', openSettings),
-    navItem('exit', 'Regular X', () => open('/home?deck=0', '_blank', 'noopener')));
+    navItem('exit', 'Regular X', () => open('/home?deck=0', '_blank', 'noopener,noreferrer')));
 
   const drawerTitle = el('h2', {}, 'New Tweet');
   const drawerSpinner = el('div', { class: 'bh-spinner' });

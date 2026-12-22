@@ -767,7 +767,7 @@ BH.startFrame = (ctx) => {
 
     if (hit.matches('a[href]') && !hit.matches('[role="tab"]')) {
       const path = BH.internalPath(hit.href);
-      if (path === null) { hit.target = '_blank'; hit.rel = 'noopener'; return; }
+      if (path === null) { hit.target = '_blank'; hit.rel = 'noopener noreferrer'; return; }
       if (hit.closest('[role="dialog"]') || ctx.role === 'compose') return;
       if (ctx.type === 'messages') return;
       take();
@@ -898,7 +898,7 @@ BH.startFrame = (ctx) => {
     BH.loadState().then((state) => {
       const colOpts = ctx.role === 'column' ? state.columns.find((c) => c.id === ctx.id)?.opts : null;
       updateConfig(state.settings, colOpts || opts);
-    });
+    }).catch(() => schedule());
   } else {
     schedule();
   }

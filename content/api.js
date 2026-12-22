@@ -251,23 +251,6 @@
     return json.data;
   }
 
-  async function restPost(path, params) {
-    await loadCache();
-    const res = await fetch(`https://api.x.com${path}`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { ...headers(false), 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams(params).toString(),
-    });
-    if (res.status === 429) {
-      const err = new Error('Rate limited');
-      err.rateLimited = true;
-      throw err;
-    }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json().catch(() => ({}));
-  }
-
   // --------------------------------------------------- data normalization
 
   const unwrap = (node) => {
@@ -797,9 +780,6 @@
     { method: 'POST' },
   );
   const deleteTweet = (tweetId) => gql('deleteTweetMutation', { tweetId: String(tweetId) }, { method: 'POST' });
-  const follow = (userId, on) => restPost(on ? '/1.1/friendships/create.json' : '/1.1/friendships/destroy.json', { user_id: String(userId) });
-  const muteUser = (userId, on) => restPost(on ? '/1.1/mutes/users/create.json' : '/1.1/mutes/users/destroy.json', { user_id: String(userId) });
-  const blockUser = (userId) => restPost('/1.1/blocks/create.json', { user_id: String(userId) });
 
   BH.NATIVE_TYPES = new Set(['home', 'user', 'notifications', 'search', 'list', 'mentions', 'trending', 'likes', 'bookmarks']);
 
@@ -816,9 +796,6 @@
     retweet,
     bookmark,
     deleteTweet,
-    follow,
-    muteUser,
-    blockUser,
     viewerId,
   };
 })();

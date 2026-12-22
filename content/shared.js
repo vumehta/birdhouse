@@ -70,10 +70,10 @@ BH.openInNewTab = (pathOrUrl, active = false) => {
   if (!/^https?:\/\//.test(url)) return;
   try {
     chrome.runtime.sendMessage({ bh: 'open-tab', url, active }, () => {
-      if (chrome.runtime.lastError) open(url, '_blank', 'noopener');
+      if (chrome.runtime.lastError) open(url, '_blank', 'noopener,noreferrer');
     });
   } catch {
-    open(url, '_blank', 'noopener');
+    open(url, '_blank', 'noopener,noreferrer');
   }
 };
 
