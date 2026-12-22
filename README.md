@@ -6,14 +6,20 @@ Each column is a normal X page, restyled and running under your own login. Birdh
 
 ## Install
 
-1. Go to `chrome://extensions`. This address works in both Helium and Brave.
-2. Turn on **Developer mode** (top right). Leave it on afterwards, because recent Chromium versions disable extensions installed this way when it is off.
-3. Click **Load unpacked** and choose this `birdhouse` folder.
-4. Sign in to x.com as usual, then open x.com. The deck appears in place of Home.
+It works in Chrome, Helium, Brave, Edge and other Chromium browsers, version 120 or later.
 
-The browser runs the extension from this folder, so don't move or delete it. If you do move it, remove the extension and load it again from the new place.
+1. Download [birdhouse.zip](https://github.com/vumehta/birdhouse/releases/latest/download/birdhouse.zip) and unzip it somewhere it can stay. The browser runs the extension from that folder.
+2. Go to `chrome://extensions`.
+3. Turn on **Developer mode** (top right). Leave it on afterwards, because recent Chromium versions disable extensions installed this way when it is off.
+4. Click **Load unpacked** and choose the unzipped `birdhouse` folder, the one with `manifest.json` in it.
+5. Sign in to x.com as usual, then open x.com. The deck appears in place of Home.
 
-After changing any file here, click the reload arrow on the Birdhouse card in `chrome://extensions`, then reload x.com.
+## Update
+
+Birdhouse doesn't update itself. New versions are on the [releases page](https://github.com/vumehta/birdhouse/releases).
+
+1. Download the new `birdhouse.zip` and unzip it over your existing `birdhouse` folder, replacing the files. Keep the same folder: loading it from a new place starts you off with the default columns.
+2. Click the reload arrow on the Birdhouse card in `chrome://extensions`, then reload x.com.
 
 ## Use
 
@@ -62,3 +68,7 @@ If you turn the last one off, open the deck with the toolbar icon.
 ## Turn it off
 
 Use the switch on the Birdhouse card in `chrome://extensions`, or click **Remove** there. X goes back to normal, apart from the Following order described above.
+
+## Release a new version
+
+Raise `version` in `manifest.json` and push to `main`. GitHub then publishes a release with the zip, usually within a minute.

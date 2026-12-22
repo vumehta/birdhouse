@@ -1,0 +1,54 @@
+# Publishes a release with a ready-to-load zip whenever a new version reaches main.
+# To release: raise "version" in manifest.json and push. Other pushes do nothing.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Publish this version if it isn't out yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(jq -er .version manifest.json)"
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "v$version is already out."
+            exit 0
+          fi
+
+          # No top folder inside, so unzipping gives one folder that can be loaded as it is.
+          git archive --format=zip --output=birdhouse.zip HEAD -- . ':(exclude).github'
+
+          previous="$(git describe --tags --abbrev=0 2> /dev/null || true)"
+          {
+            echo "## Changes"
+            echo
+            git log --format='- %s' "${previous:+$previous..}HEAD" -- . ':(exclude).github' ':(exclude)README.md'
+            cat << 'NOTES'
+
+          ## Install
+
+          1. Download **birdhouse.zip** below and unzip it somewhere it can stay.
+          2. Go to `chrome://extensions` and turn on **Developer mode** (top right).
+          3. Click **Load unpacked** and choose the unzipped `birdhouse` folder, the one with `manifest.json` in it.
+          4. Open x.com.
+
+          ## Update
+
+          1. Unzip the new version over your existing `birdhouse` folder, replacing the files. Keeping the same folder keeps your columns and settings.
+          2. Click the reload arrow on the Birdhouse card in `chrome://extensions`, then reload x.com.
+          NOTES
+          } > notes.md
+
+          gh release create "v$version" birdhouse.zip --target "$GITHUB_SHA" --title "Birdhouse $version" --notes-file notes.md
