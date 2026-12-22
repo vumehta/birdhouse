@@ -46,12 +46,14 @@ html[data-bh="frame"] {
   /* X's body text is 15px at scale 1. */
   --x-font-scale: calc(var(--bh-font-size, 14) / 15) !important;
   --x-timeline-max-width: 100%;
-  background: var(--x-bg-primary);
+  /* X paints this black with a stronger rule, and body is only one screen tall, so
+     without !important the column turns black as soon as you scroll. */
+  background: var(--x-bg-primary) !important;
   scrollbar-width: thin;
   scrollbar-color: var(--bh-thumb) transparent;
 }
 html[data-bh="frame"] body {
-  background: var(--x-bg-primary);
+  background: var(--x-bg-primary) !important;
   font-family: var(--bh-sans);
 }
 html[data-bh="frame"] .letterforms-chirp { font-family: var(--bh-sans); font-feature-settings: normal; }
