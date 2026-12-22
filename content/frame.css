@@ -1,0 +1,173 @@
+/* Restyles X inside a column. Everything is scoped to html[data-bh="frame"], an
+   attribute only the deck's own frames ever get, so normal X tabs are untouched. */
+
+/* ---------- colours and type: TweetDeck's palette through X's own variables */
+
+html[data-bh="frame"][data-theme="dark"] {
+  color-scheme: dark;
+  --x-bg-primary: #15202b;
+  --x-bg-secondary: #1c2938;
+  --x-bg-tertiary: #1c2938;
+  --x-bg-modal: #1c2938;
+  --x-bg-sheets: #1c2938;
+  --x-bg-inputs: #10171e;
+  --x-fg-primary: #f5f8fa;
+  --x-fg-secondary: #8899a6;
+  --x-fg-tertiary: #657786;
+  --x-border-normal: #000;
+  --x-border-divider: #000;
+  --x-btn-secondary: #1c2938;
+  --x-hover-subtle: rgb(255 255 255 / 3%);
+  --bh-line: #000;
+  --bh-thumb: #3d5466;
+}
+html[data-bh="frame"][data-theme="light"] {
+  color-scheme: light;
+  --x-bg-primary: #fff;
+  --x-bg-secondary: #f5f8fa;
+  --x-bg-tertiary: #f5f8fa;
+  --x-fg-primary: #14171a;
+  --x-fg-secondary: #657786;
+  --x-fg-tertiary: #8899a6;
+  --x-border-normal: #e1e8ed;
+  --x-border-divider: #e1e8ed;
+  --x-hover-subtle: rgb(20 23 26 / 2%);
+  --bh-line: #e1e8ed;
+  --bh-thumb: #ccd6dd;
+}
+html[data-bh="frame"] {
+  --x-fg-brand: #1da1f2;
+  --x-blue-500: #1da1f2;
+  --x-btn-brand: #1da1f2;
+  --x-magenta-500: #e0245e;
+  --x-green-500: #17bf63;
+  --bh-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, "Helvetica Neue", Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+  --x-font-sans: var(--bh-sans);
+  /* X's body text is 15px at scale 1. */
+  --x-font-scale: calc(var(--bh-font-size, 14) / 15) !important;
+  --x-timeline-max-width: 100%;
+  background: var(--x-bg-primary);
+  scrollbar-width: thin;
+  scrollbar-color: var(--bh-thumb) transparent;
+}
+html[data-bh="frame"] body {
+  background: var(--x-bg-primary);
+  font-family: var(--bh-sans);
+}
+html[data-bh="frame"] .letterforms-chirp { font-family: var(--bh-sans); font-feature-settings: normal; }
+
+/* ---------- X's own chrome: the deck provides all of this */
+
+html[data-bh="frame"] :is(
+  [data-bh-trim],
+  [data-bh-off],
+  [data-app-frame-nav],
+  [data-compose-fab],
+  [data-app-frame] aside,
+  header[role="banner"],
+  [data-testid="BottomBar"],
+  [data-testid="TopNavBar"],
+  [data-testid="sidebarColumn"],
+  [data-testid="FloatingActionButtons_Tweet_Button"],
+  [data-testid="GrokDrawer"],
+  [data-testid="DMDrawer"]
+) { display: none !important; }
+html[data-bh="frame"] div:has(> [data-bottom-bar]) { display: none !important; }
+
+html[data-bh="frame"]:is([data-bh-role="detail"], [data-bh-type="notifications"], [data-bh-type="mentions"], [data-bh-type="trending"])
+  main :is([data-top-chrome], [data-page-header]) { display: none !important; }
+html[data-bh="frame"][data-bh-role="detail"] main > .sticky.top-0 { display: none !important; }
+
+html[data-bh="frame"] main { border: 0 !important; max-width: none !important; }
+
+/* ---------- your lists, in the "Add column" dialog */
+
+html[data-bh="frame"][data-bh-role="lists"] main :is(
+  [data-top-chrome],
+  [data-page-header],
+  a[href$="/i/lists/suggested"],
+  [data-href$="/i/lists/suggested"],
+  [data-href*="/i/lists/"] button,
+  [data-testid="listCell"] button
+) { display: none !important; }
+html[data-bh="frame"][data-bh-role="lists"] main h2:not(.sr-only) { margin-inline-start: -4px; font-size: 14px; line-height: 20px; font-weight: 700; }
+html[data-bh="frame"][data-bh-role="lists"] [data-href*="/i/lists/"] { padding: 8px 12px !important; border-bottom: 1px solid var(--bh-line); border-radius: 0; }
+html[data-bh="frame"][data-bh-role="lists"] [data-href*="/i/lists/"]:hover { background: rgb(29 161 242 / 14%); }
+html[data-bh="frame"][data-bh-role="lists"] [data-href*="/i/lists/"] > .gap-4 { gap: 10px; }
+html[data-bh="frame"][data-bh-role="lists"] [data-href*="/i/lists/"] .size-12 { width: 36px; height: 36px; }
+
+/* A strict filter can hide nearly everything X loads. The extra height keeps the
+   end of the list out of view, so X does not page through the whole timeline. */
+html[data-bh="frame"][data-bh-filtered] main section ul { min-height: 250vh; }
+
+/* ---------- a tweet: 36px avatar in a 46px gutter, 8px/10px padding, hairline */
+
+html[data-bh="frame"] [role="article"][data-href] {
+  padding: 8px 10px !important;
+  border-bottom: 1px solid var(--bh-line);
+  border-radius: 0;
+}
+html[data-bh="frame"] li:has(> [role="article"][data-href]) { border: 0; }
+html[data-bh="frame"] [role="article"] > article { gap: 2px; }
+html[data-bh="frame"] [role="article"] > article > .flex { gap: 10px; }
+html[data-bh="frame"] [role="article"] > article .w-10:has(> [data-post-avatar]) { width: 36px; }
+html[data-bh="frame"] [data-post-avatar] > * { width: 36px !important; height: 36px !important; }
+html[data-bh="frame"] [role="article"] .-ms-12 { margin-inline-start: -46px !important; gap: 10px; }
+html[data-bh="frame"] [role="article"] .-ms-12 .x-avatar { width: 36px !important; height: 36px !important; }
+html[data-bh="frame"] [role="article"] > article > .flex > .flex-1 { gap: 5px; }
+
+/* Name and handle on the left, time on the right. */
+html[data-bh="frame"] [role="article"] .\@container\/post { container-type: normal; }
+html[data-bh="frame"] [role="article"] .\@container\/post > .x-middot-group {
+  display: flex; flex: 1 1 auto; flex-wrap: nowrap; align-items: flex-start;
+}
+html[data-bh="frame"] [role="article"] .x-middot-group > :first-child { flex: 0 1 auto; min-width: 0; }
+html[data-bh="frame"] [role="article"] .x-middot-group > :has([id$="-time"]) { margin-inline-start: auto; padding-inline-start: 6px; }
+html[data-bh="frame"] [role="article"] .x-middot-group > ::before,
+html[data-bh="frame"] [role="article"] .x-middot-group > ::after { content: none !important; }
+html[data-bh="frame"] [id$="-time"] { font-size: 12px; color: var(--x-fg-tertiary); }
+html[data-bh="frame"] [role="article"] .x-middot-group [id$="-author"] { overflow: hidden; }
+html[data-bh="frame"] [id$="-author"] a > div { font-weight: 700; }
+
+/* ---------- actions: reply, retweet, like, share, then "more" */
+
+html[data-bh="frame"] [role="article"] [id$="-counts"] {
+  justify-content: flex-start !important; gap: 0;
+  width: auto !important; margin: 3px 0 0 -4px !important; height: 20px;
+}
+html[data-bh="frame"] [role="article"] [id$="-counts"] > * { flex: 0 0 auto !important; margin-inline-end: 8px; }
+html[data-bh="frame"] [role="article"] [id$="-counts"] .x-engagement-pill { height: 22px; padding-inline: 4px; }
+html[data-bh="frame"] [role="article"] [id$="-counts"] .x-engagement-pill > :first-child { width: 16px; height: 16px; }
+html[data-bh="frame"] [role="article"] [id$="-counts"] .w-9 { width: 24px; padding: 0; }
+html[data-bh="frame"] [role="article"] [id$="-counts"] button:not([aria-pressed="true"]) { color: var(--x-fg-secondary); }
+html[data-bh="frame"] [role="article"] [id$="-counts"] .x-animated-count-visual { font-size: 12px; }
+html[data-bh="frame"] [role="article"] [id$="-counts"] div:has(> [data-engagement-action="bookmark"]) { display: none; }
+html[data-bh="frame"][data-bh-no-views] [data-engagement-action="generic"] { display: none !important; }
+
+/* X puts "more" top right. TweetDeck had it at the end of the actions. */
+html[data-bh="frame"] [role="article"][data-href] .\@container\/post > :last-child:has([aria-haspopup="menu"]) {
+  position: absolute; inset-inline-end: 6px; bottom: 6px; z-index: 1; margin: 0;
+}
+html[data-bh="frame"] [role="article"][data-href] .\@container\/post > :last-child button { height: 24px; margin: 0; color: var(--x-fg-secondary); }
+
+/* ---------- badges: paid ticks go, business and government marks stay */
+
+html[data-bh="frame"][data-bh-no-checks] :is(
+  [role="button"]:has(> svg > use[href^="#icon-verified-premium"]),
+  div:has(> [role="button"]:only-child > svg > use[href^="#icon-verified-premium"])
+) { display: none !important; }
+
+/* ---------- media preview sizes, per column: 130px crop is TweetDeck's default */
+
+html[data-bh="frame"] [id$="-attachments"] { margin-top: 3px; }
+html[data-bh="frame"] [id$="-attachments"] > div { border-radius: 14px; }
+html[data-bh="frame"][data-bh-media="medium"]:not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"]):not(:has(video)) {
+  height: 130px !important; aspect-ratio: auto !important; width: 100% !important; max-width: none !important;
+}
+html[data-bh="frame"][data-bh-media="small"]:not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"], video) {
+  height: 77px !important; aspect-ratio: auto !important; width: 50% !important;
+}
+html[data-bh="frame"]:is([data-bh-media="medium"], [data-bh-media="small"]) [role="article"][data-href] [id$="-attachments"] > div:has(a[href*="/photo/"]) img {
+  width: 100%; height: 100%; object-fit: cover;
+}
+html[data-bh="frame"][data-bh-media="off"]:not([data-bh-role="detail"]) [role="article"][data-href] [id$="-attachments"] { display: none; }
