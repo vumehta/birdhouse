@@ -22,6 +22,8 @@ BH.startDeck = async () => {
   const MAX_COLUMN_ITEMS = 120;
   const MAX_SEEN_IDS = 1500;
   const MAX_PENDING_ITEMS = 200;
+  const BURST = 10;             // this many new Tweets in one look may not be all of them
+  const PAGE_END_EVERY = 40;    // how far down the newest known page end may drift
   const INITIAL_RENDER = 20;
   const RENDER_STEP = 20;
   const MAX_DOM_AT_TOP = 36;
@@ -173,6 +175,7 @@ BH.startDeck = async () => {
       items: [],
       seenIds: new Set(),
       pendingItems: [],
+      pendingRestart: false, // pendingItems don't reach down to items, so they replace them
       renderLimit: INITIAL_RENDER,
       renderedIndex: 0,
       topCursor: '',
@@ -238,6 +241,7 @@ BH.startDeck = async () => {
       onDelete: (tweetId) => {
         const rm = (arr) => {
           const i = arr.findIndex((it) => it.id === tweetId);
+          if (i > 0) arr[i - 1].cursorAfter ||= arr[i].cursorAfter;
           if (i >= 0) arr.splice(i, 1);
           return i >= 0;
         };
@@ -392,7 +396,6 @@ BH.startDeck = async () => {
     if (!added.length) return;
     const insertAt = findInsertIndex(view.items);
     view.items.splice(insertAt, 0, ...added);
-    if (view.items.length > MAX_COLUMN_ITEMS) view.items.length = MAX_COLUMN_ITEMS;
     view.renderedIndex = Math.min(view.items.length, view.renderedIndex + added.length);
 
     if (!view.feed) return;
@@ -439,24 +442,62 @@ BH.startDeck = async () => {
     view.renderLimit = Math.min(MAX_DOM_AT_TOP, Math.max(INITIAL_RENDER, children.length - 1));
   }
 
+  // X's paging cursors only continue from the end of a page it sent, so the last item of a
+  // page keeps the cursor that follows it. Lists are only ever cut there: cutting anywhere
+  // else would skip the Tweets between the cut and the next page.
+  function cutAtPageEnd(view, list, max, keep = 0) {
+    if (list.length <= max) return '';
+    let end = -1;
+    for (let i = Math.max(0, keep - 1); i < list.length - 1; i++) {
+      if (i >= max && end >= 0) break;
+      if (list[i].cursorAfter) end = i;
+    }
+    if (end < 0) return '';
+    const removed = list.splice(end + 1);
+    // Forget them, so that they can load again. Ranked feeds could move them to the top instead.
+    if (usesTopCursor(view.column)) for (const it of removed) view.seenIds.delete(it.id);
+    return list[end].cursorAfter;
+  }
+
+  function trimItems(view) {
+    let keep = 0;
+    for (let node = view.feed?.lastElementChild; node && !keep; node = node.previousElementSibling) {
+      const id = node.dataset.id;
+      if (id) keep = view.items.findIndex((it) => it.id === id) + 1;
+    }
+    const cursor = cutAtPageEnd(view, view.items, MAX_COLUMN_ITEMS, keep);
+    if (!cursor) return;
+    view.bottomCursor = cursor;
+    view.renderedIndex = Math.min(view.renderedIndex, view.items.length);
+  }
+
   function flushPending(view, scrollToTop = false) {
     if (!view.pendingItems.length) return;
     const added = view.pendingItems.splice(0);
+    const restart = view.pendingRestart;
+    view.pendingRestart = false;
     updateNewBar(view);
-    if (!scrollToTop && view.atTop && view.feed) {
+    if (!restart && !scrollToTop && view.atTop && view.feed) {
       setState(view, { atTop: true, waiting: false });
       prependItemsAtTop(view, added);
+      trimItems(view);
       return;
     }
-    const insertAt = findInsertIndex(view.items);
-    view.items.splice(insertAt, 0, ...added);
-    if ((scrollToTop || view.atTop) && view.items.length > MAX_COLUMN_ITEMS) {
-      view.items.length = MAX_COLUMN_ITEMS;
+    if (restart) {
+      view.items = [...view.items.filter((it) => it.pinned), ...added];
+      view.bottomCursor = added.at(-1).cursorAfter || '';
+      view.seenIds.clear();
+      for (const it of view.items) rememberSeen(view, it.id);
+      view.selectedIdx = -1;
+    } else {
+      view.items.splice(findInsertIndex(view.items), 0, ...added);
     }
-    setState(view, { atTop: scrollToTop ? true : view.atTop, waiting: false });
-    renderNativeItems(view, { preserveScroll: !scrollToTop });
-    if (scrollToTop && view.feed) {
-      view.feed.scrollTo({ top: 0, behavior: calm() ? 'instant' : 'smooth' });
+    const toTop = scrollToTop || restart;
+    setState(view, { atTop: toTop || view.atTop, waiting: false });
+    renderNativeItems(view, { preserveScroll: !toTop });
+    if (view.atTop) trimItems(view);
+    if (toTop && view.feed) {
+      view.feed.scrollTo({ top: 0, behavior: calm() || !scrollToTop ? 'instant' : 'smooth' });
     }
   }
 
@@ -479,6 +520,7 @@ BH.startDeck = async () => {
       view.items = [];
       view.seenIds.clear();
       view.pendingItems = [];
+      view.pendingRestart = false;
       for (const it of items) {
         if (it.id && view.seenIds.has(it.id)) continue;
         rememberSeen(view, it.id);
@@ -486,6 +528,7 @@ BH.startDeck = async () => {
       }
       view.topCursor = topCursor || '';
       view.bottomCursor = bottomCursor;
+      if (view.items.length) view.items.at(-1).cursorAfter = bottomCursor;
       view.loadedOnce = true;
       view.touched = Date.now();
       view.lookAt = Date.now() + lookEvery(view.column.type);
@@ -537,13 +580,15 @@ BH.startDeck = async () => {
   async function loadMoreNative(view) {
     if (!view.bottomCursor || view.loadingMore || view.fetching) return;
     const gen = view.reqGen;
+    const cursor = view.bottomCursor;
     view.loadingMore = true;
     const footer = el('div', { class: 'bh-feed-more' }, 'Loading…');
     view.feed?.append(footer);
     try {
-      const { items, bottomCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts, view.bottomCursor);
+      const { items, bottomCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts, cursor);
       footer.remove();
-      if (!views.has(view.column.id) || view.reqGen !== gen) return;
+      // A list that was cut or replaced in the meantime no longer ends where this page starts.
+      if (!views.has(view.column.id) || view.reqGen !== gen || view.bottomCursor !== cursor) return;
       view.bottomCursor = bottomCursor && bottomCursor !== view.bottomCursor ? bottomCursor : '';
       const cb = makeRenderCallbacks(view);
       const exclude = BH.render.parseExclude(view.column.opts);
@@ -559,6 +604,7 @@ BH.startDeck = async () => {
           if (node) { frag.append(node); added++; }
         }
       }
+      if (view.items.length) view.items.at(-1).cursorAfter = view.bottomCursor;
       if (added) {
         view.renderedIndex = view.items.length;
         view.feed?.append(frag);
@@ -581,6 +627,38 @@ BH.startDeck = async () => {
     return true;
   }
 
+  // The same entry, in the same place in the timeline. Retweets share an id with the original,
+  // and conversations and grouped notifications move up when something is added to them.
+  const sameEntry = (a, b) => a.id === b.id && a.kind === b.kind && (a.kind === 'notification'
+    ? a.timestamp === b.timestamp
+    : a.kind === 'tweet' && !a.threadLink && !a.pinned && !a.isPromoted
+      && (a.entryId === b.entryId || (!a.retweetedBy && !b.retweetedBy)));
+
+  // What a new page has to join up with.
+  const knownItems = (view) => (view.pendingRestart ? view.pendingItems : [...view.pendingItems, ...view.items]);
+
+  function needsPageEnd(view) {
+    const known = knownItems(view);
+    const end = known.findIndex((it) => it.cursorAfter);
+    return !known.length || (end < 0 ? known.length : end) > PAGE_END_EVERY;
+  }
+
+  // Notes where a page ended: at the lowest of its last entries, down to one that is surely in
+  // its place. If an entry is missing here, nothing is noted.
+  function markPageEnd(view, page) {
+    if (!page.bottomCursor) return;
+    const known = knownItems(view);
+    let end = -1;
+    for (const it of page.items.toReversed()) {
+      if (it.pinned || it.isPromoted || it.kind === 'heading') continue;
+      const at = known.findIndex((k) => k.id === it.id);
+      if (at < 0) return;
+      if (it.retweetedBy && !known[at].retweetedBy) continue; // left out, as the original is here
+      end = Math.max(end, at);
+      if (sameEntry(known[at], it)) { known[end].cursorAfter = page.bottomCursor; return; }
+    }
+  }
+
   async function lookNative(view) {
     if (view.fetching || !view.loadedOnce || view.panels.length) return;
     if (performance.now() - view.lastTouch < 3000 || String(getSelection()) !== '') {
@@ -589,11 +667,19 @@ BH.startDeck = async () => {
     }
     const gen = view.reqGen;
     const chronological = usesTopCursor(view.column);
-    const cursor = chronological ? view.topCursor : '';
+    // Looking from the top cursor is a much smaller request, but only a full first page shows
+    // whether it joins up with what is here, and where older Tweets continue from.
+    let cursor = chronological && !needsPageEnd(view) ? view.topCursor : '';
     view.fetching = true;
     try {
-      const { items, topCursor } = await BH.api.fetchColumn(view.column.type, view.column.opts, cursor);
+      let page = await BH.api.fetchColumn(view.column.type, view.column.opts, cursor);
       if (!views.has(view.column.id) || view.reqGen !== gen) return;
+      if (cursor && page.items.filter((it) => !it.isPromoted && !view.seenIds.has(it.id)).length >= BURST) {
+        cursor = '';
+        page = await BH.api.fetchColumn(view.column.type, view.column.opts);
+        if (!views.has(view.column.id) || view.reqGen !== gen) return;
+      }
+      const { items, topCursor } = page;
       view.touched = Date.now();
       if (topCursor) view.topCursor = topCursor;
 
@@ -615,8 +701,22 @@ BH.startDeck = async () => {
         ? (view.items.find((x) => !x.pinned && x.timestamp > 0)?.timestamp || 0)
         : 0;
       const fresh = [];
+      const known = knownItems(view);
+      const entries = items.filter((it) => it.id && !it.pinned && !it.isPromoted && it.kind !== 'heading');
+      const restart = chronological && !cursor && entries.length > 0
+        && !entries.some((it) => known.some((k) => sameEntry(k, it)));
+      if (restart) {
+        const ids = new Set();
+        for (const it of items) {
+          if (!it.id || it.pinned || ids.has(it.id)) continue;
+          ids.add(it.id);
+          rememberSeen(view, it.id);
+          fresh.push(it);
+        }
+        fresh.at(-1).cursorAfter = page.bottomCursor;
+      }
       let sawExisting = false;
-      for (const it of items) {
+      for (const it of restart ? [] : items) {
         if (!it.id || it.pinned) continue;
         if (it.isPromoted) {
           if (!view.seenIds.has(it.id)) {
@@ -640,18 +740,21 @@ BH.startDeck = async () => {
         rememberSeen(view, it.id);
         fresh.push(it);
       }
+      if (restart) {
+        view.pendingItems = fresh;
+        view.pendingRestart = true;
+      } else {
+        view.pendingItems.unshift(...fresh);
+        if (chronological && !cursor) markPageEnd(view, page);
+        else if (!chronological && fresh.length) fresh.at(-1).cursorAfter = page.bottomCursor;
+      }
       if (!fresh.length) return;
-
-      const exclude = BH.render.parseExclude(view.column.opts);
-      const applyTimeline = BH.TWEET_TYPES.has(view.column.type);
-      const visibleFresh = fresh.filter((it) => BH.render.matchesFilter(it, view.column.opts, settings, exclude, applyTimeline));
+      if (cutAtPageEnd(view, view.pendingItems, MAX_PENDING_ITEMS)) view.pendingRestart = true;
 
       const hasAudioPlaying = view.feed && [...view.feed.querySelectorAll('video')].some((v) => !v.paused && !v.muted);
       if (settings.stream && view.atTop && !hasAudioPlaying && performance.now() - view.lastTouch >= 3000 && String(getSelection()) === '') {
-        prependItemsAtTop(view, fresh);
-      } else if (visibleFresh.length) {
-        view.pendingItems.unshift(...fresh);
-        if (view.pendingItems.length > MAX_PENDING_ITEMS) view.pendingItems.length = MAX_PENDING_ITEMS;
+        flushPending(view, false);
+      } else {
         updateNewBar(view);
         setState(view, { atTop: view.atTop, waiting: countVisiblePending(view) > 0 });
       }
@@ -707,6 +810,7 @@ BH.startDeck = async () => {
         view.newBar = null;
         view.items = [];
         view.pendingItems = [];
+        view.pendingRestart = false;
         view.seenIds.clear();
         view.topCursor = '';
         view.bottomCursor = '';
@@ -848,7 +952,7 @@ BH.startDeck = async () => {
   function toTop(view) {
     if (view.mode === 'native') {
       if (!view.loadedOnce) { load(view); return; }
-      if (view.pendingItems.length) { flushPending(view, true); return; }
+      if (countVisiblePending(view)) { flushPending(view, true); return; }
       if (view.atTop) load(view);
       else view.feed?.scrollTo({ top: 0, behavior: calm() ? 'instant' : 'smooth' });
       return;
