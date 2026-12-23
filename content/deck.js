@@ -53,14 +53,20 @@ BH.startDeck = async () => {
   const iconButton = (icon, label, onclick, extra = {}) =>
     el('button', { type: 'button', title: label, 'aria-label': label, onclick, ...extra }, BH.icon(icon));
 
-  let lastSavedJson = '';
+  // chrome.storage hands objects back with their keys sorted, so compare without key order.
+  const stableJson = (value) => JSON.stringify(value, (_, v) => (v && typeof v === 'object' && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v));
+
+  let savesInFlight = 0;
   const save = async () => {
+    savesInFlight++;
     try {
-      lastSavedJson = JSON.stringify({ settings, columns });
       await chrome.storage.local.set({ settings, columns });
     } catch (error) {
       console.error('Birdhouse could not save:', error);
       showNotice('Birdhouse was updated. Reload this page to keep your changes.', 'Reload', () => location.reload());
+    } finally {
+      savesInFlight--;
     }
   };
   const newId = () => crypto.randomUUID().slice(0, 8);
@@ -1009,6 +1015,7 @@ BH.startDeck = async () => {
     const { opts } = column;
     const index = columns.findIndex((c) => c.id === column.id);
     const set = (key, value, reload = false) => {
+      const { opts } = view.column; // a change from another tab may have replaced the column since the panel opened
       if (value === '' || value === false || value === undefined) delete opts[key];
       else opts[key] = value;
       save();
@@ -1828,10 +1835,11 @@ BH.startDeck = async () => {
 
   // Single storage listener for multi-tab sync (replaces N per-iframe storage listeners).
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local') return;
+    // While a save of ours is on its way, this is an older state that it will replace.
+    if (area !== 'local' || savesInFlight) return;
     const nextSettings = changes.settings?.newValue ? { ...BH.DEFAULT_SETTINGS, ...changes.settings.newValue } : settings;
     const nextColumns = Array.isArray(changes.columns?.newValue) ? changes.columns.newValue : columns;
-    if (JSON.stringify({ settings: nextSettings, columns: nextColumns }) === lastSavedJson) return;
+    if (stableJson([nextSettings, nextColumns]) === stableJson([settings, columns])) return;
     if (changes.settings?.newValue) {
       const prev = settings;
       settings = nextSettings;
