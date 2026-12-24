@@ -891,7 +891,7 @@ BH.startDeck = async () => {
       if (v.mode === 'native') {
         if (!v.loadedOnce || v.fetching || !v.onScreen) continue;
       } else {
-        if (!v.frame || v.loading || !v.atTop) continue;
+        if (!v.frame || v.loading || !v.atTop || !v.onScreen) continue;
       }
       if (!best || v.lookAt < best.lookAt) best = v;
     }
