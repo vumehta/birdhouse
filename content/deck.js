@@ -627,11 +627,14 @@ BH.startDeck = async () => {
     return true;
   }
 
+  // A conversation's place in the timeline is that of its last Tweet.
+  const endsEntry = (it) => !it.threadLink || it.threadLink === 'above';
+
   // The same entry, in the same place in the timeline. Retweets share an id with the original,
   // and conversations and grouped notifications move up when something is added to them.
   const sameEntry = (a, b) => a.id === b.id && a.kind === b.kind && (a.kind === 'notification'
     ? a.timestamp === b.timestamp
-    : a.kind === 'tweet' && !a.threadLink && !a.pinned && !a.isPromoted
+    : a.kind === 'tweet' && endsEntry(a) && endsEntry(b) && !a.pinned && !a.isPromoted
       && (a.entryId === b.entryId || (!a.retweetedBy && !b.retweetedBy)));
 
   // What a new page has to join up with.
@@ -649,13 +652,16 @@ BH.startDeck = async () => {
     if (!page.bottomCursor) return;
     const known = knownItems(view);
     let end = -1;
+    let sure = false;
     for (const it of page.items.toReversed()) {
       if (it.pinned || it.isPromoted || it.kind === 'heading') continue;
       const at = known.findIndex((k) => k.id === it.id);
       if (at < 0) return;
       if (it.retweetedBy && !known[at].retweetedBy) continue; // left out, as the original is here
       end = Math.max(end, at);
-      if (sameEntry(known[at], it)) { known[end].cursorAfter = page.bottomCursor; return; }
+      sure ||= sameEntry(known[at], it);
+      // The rest of a conversation can be lower down here than its last Tweet, so take all of it.
+      if (sure && (!it.threadLink || it.threadLink === 'below')) { known[end].cursorAfter = page.bottomCursor; return; }
     }
   }
 
