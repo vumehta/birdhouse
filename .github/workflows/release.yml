@@ -28,13 +28,13 @@ jobs:
           fi
 
           # No top folder inside, so unzipping gives one folder that can be loaded as it is.
-          git archive --format=zip --output=birdhouse.zip HEAD -- . ':(exclude).github'
+          git archive --format=zip --output=birdhouse.zip HEAD -- . ':(exclude).github' ':(exclude)CLAUDE.md'
 
           previous="$(git describe --tags --abbrev=0 2> /dev/null || true)"
           {
             echo "## Changes"
             echo
-            git log --format='- %s' "${previous:+$previous..}HEAD" -- . ':(exclude).github' ':(exclude)README.md'
+            git log --format='- %s' "${previous:+$previous..}HEAD" -- . ':(exclude).github' ':(exclude)CLAUDE.md' ':(exclude)README.md'
             cat << 'NOTES'
 
           ## Install
